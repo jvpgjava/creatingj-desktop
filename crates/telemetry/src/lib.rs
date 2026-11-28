@@ -77,6 +77,8 @@ pub struct BaselineReport {
     pub ui_engine: String,
     pub cold_init_us: u64,
     pub mascot_decode_us: u64,
+    pub buffer_100k_viewport_us: u64,
+    pub buffer_1k_inserts_us: u64,
     pub rss_kib: Option<u64>,
     pub frame_budget_target_ms: u32,
     pub idle_repaint_mode: String,

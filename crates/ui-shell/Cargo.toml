@@ -11,5 +11,7 @@ workspace = true
 [dependencies]
 creatingj-settings = { path = "../settings" }
 creatingj-telemetry = { path = "../telemetry" }
+creatingj-text-buffer = { path = "../text-buffer" }
+creatingj-text-editor = { path = "../text-editor" }
 eframe.workspace = true
 image.workspace = true

@@ -1,5 +1,6 @@
 use creatingj_settings::StudioSettings;
 use creatingj_telemetry::{BaselineReport, measure_current_process_rss_kib};
+use creatingj_text_buffer::TextBuffer;
 use creatingj_ui_shell::{StudioShellApp, TAGLINE, build_window_icon, decode_mascot_png};
 use eframe::egui;
 use std::env;
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
         return run_bench_baseline();
     }
 
-    let workspace_path = args.first().map(PathBuf::from);
+    let initial_path = args.first().map(PathBuf::from);
     let settings = StudioSettings::default_workspace_layout();
     if let Err(err) = settings.validate() {
         eprintln!("Configuração inválida: {err}");
@@ -52,7 +53,7 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "CreatingJ Studio",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(StudioShellApp::new(settings, workspace_path)))),
+        Box::new(move |_cc| Ok(Box::new(StudioShellApp::new(settings, initial_path)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -74,6 +75,11 @@ fn run_smoke_check() -> ExitCode {
     }
     if build_window_icon().is_none() {
         eprintln!("Smoke check falhou ao gerar ícone da janela.");
+        return ExitCode::FAILURE;
+    }
+    let mut buf = TextBuffer::from_raw_text("fn main() {}\r\n");
+    if buf.insert(buf.len_chars(), "// ok\n").is_err() || buf.undo().is_none() {
+        eprintln!("Smoke check falhou no núcleo de buffer.");
         return ExitCode::FAILURE;
     }
     println!(
@@ -100,6 +106,31 @@ fn run_bench_baseline() -> ExitCode {
     }
     let mascot_decode_us = u64::try_from(mascot_start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let cold_init_us = u64::try_from(start_total.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    let mut huge_raw = String::with_capacity(2_600_000);
+    for i in 0..100_000 {
+        huge_raw.push_str("fn handler_");
+        huge_raw.push_str(&i.to_string());
+        huge_raw.push_str("() { let ok = true; }\n");
+    }
+    let mut big_buf = TextBuffer::from_raw_text(&huge_raw);
+    let vp_start = Instant::now();
+    let visible = big_buf.visible_lines(50_000, 45);
+    let buffer_100k_viewport_us = u64::try_from(vp_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    debug_assert_eq!(visible.len(), 45);
+
+    let insert_start = Instant::now();
+    let mut cursor = big_buf.line_to_char(50_000);
+    for _ in 0..1_000 {
+        if let Ok(next) = big_buf.insert(cursor, "a") {
+            cursor = next;
+        }
+    }
+    let buffer_1k_inserts_us =
+        u64::try_from(insert_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    drop(big_buf);
+    drop(huge_raw);
+
     let rss_kib = measure_current_process_rss_kib();
 
     let report = BaselineReport {
@@ -110,6 +141,8 @@ fn run_bench_baseline() -> ExitCode {
         ui_engine: "eframe 0.37 (egui + glow OpenGL reactive)".to_owned(),
         cold_init_us,
         mascot_decode_us,
+        buffer_100k_viewport_us,
+        buffer_1k_inserts_us,
         rss_kib,
         frame_budget_target_ms: 16,
         idle_repaint_mode: "event-driven (0% idle CPU)".to_owned(),
