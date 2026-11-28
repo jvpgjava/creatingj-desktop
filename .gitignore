@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.log
+/docs/
+/deploy/
+/config/
+/specs/
+/spec/
+.idea/
+*.iml
+.vscode/
+.env
+.env.*
+.DS_Store
+Thumbs.db

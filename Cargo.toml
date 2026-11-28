@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/settings",
+    "crates/telemetry",
+    "crates/ui-shell",
+    "crates/desktop-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["João Vitor Prestes Grando <jgrando.dev@gmail.com>"]
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+
+[workspace.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

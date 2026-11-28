@@ -1,0 +1,15 @@
+[package]
+name = "creatingj-ui-shell"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+creatingj-settings = { path = "../settings" }
+creatingj-telemetry = { path = "../telemetry" }
+eframe.workspace = true
+image.workspace = true
