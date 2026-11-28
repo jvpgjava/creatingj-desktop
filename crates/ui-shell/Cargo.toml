@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+creatingj-agent-bridge = { path = "../agent-bridge" }
 creatingj-ai-client = { path = "../ai-client" }
 creatingj-git-client = { path = "../git-client" }
 creatingj-lsp-client = { path = "../lsp-client" }

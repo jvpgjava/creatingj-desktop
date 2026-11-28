@@ -12,6 +12,7 @@ members = [
     "crates/terminal",
     "crates/git-client",
     "crates/ai-client",
+    "crates/agent-bridge",
     "crates/ui-shell",
     "crates/desktop-app",
 ]

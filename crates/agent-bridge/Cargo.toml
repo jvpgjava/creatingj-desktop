@@ -1,0 +1,16 @@
+[package]
+name = "creatingj-agent-bridge"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+creatingj-ai-client = { path = "../ai-client" }
+creatingj-text-buffer = { path = "../text-buffer" }
+creatingj-workspace = { path = "../workspace" }
+sha2.workspace = true
+thiserror.workspace = true

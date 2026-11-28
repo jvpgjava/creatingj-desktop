@@ -1,8 +1,12 @@
+mod agent_panel_view;
 mod ai_panel_view;
 mod editor_view;
 mod git_terminal_view;
 mod sidebar_view;
 
+use agent_panel_view::{
+    AgentAndTasksState, AgentUiAction, RightPanelTab, render_agent_tab, render_remote_tasks_tab,
+};
 use ai_panel_view::{AiPanelState, render_ai_sidebar};
 
 use creatingj_lsp_client::{
@@ -80,6 +84,8 @@ pub struct StudioShellApp {
     file_filter: String,
     search: SearchState,
     ai_state: AiPanelState,
+    agent_state: AgentAndTasksState,
+    right_tab: RightPanelTab,
     git_state: GitUiState,
     terminal: TerminalSession,
     terminal_input: String,
@@ -105,6 +111,8 @@ impl StudioShellApp {
             file_filter: String::new(),
             search: SearchState::default(),
             ai_state: AiPanelState::default(),
+            agent_state: AgentAndTasksState::default(),
+            right_tab: RightPanelTab::Chat,
             git_state: GitUiState::default(),
             terminal: TerminalSession::new(),
             terminal_input: String::new(),
@@ -497,10 +505,13 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         let active_tab = self.active_tab.and_then(|i| self.tabs.get(i));
+        let workspace_root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+        let mut agent_action: Option<AgentUiAction> = None;
+
         egui::Panel::right("creatingj_ai_panel")
-            .default_size(320.0)
-            .min_size(240.0)
-            .max_size(540.0)
+            .default_size(330.0)
+            .min_size(250.0)
+            .max_size(560.0)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_panel))
@@ -508,14 +519,58 @@ impl StudioShellApp {
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
-                render_ai_sidebar(
-                    ui,
-                    &mut self.ai_state,
-                    &self.settings.platform,
-                    active_tab,
-                    palette,
-                );
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Chat, "Chat IA");
+                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Agent, "Agente");
+                    ui.selectable_value(&mut self.right_tab, RightPanelTab::RemoteTasks, "Tarefas");
+                });
+                ui.separator();
+
+                match self.right_tab {
+                    RightPanelTab::Chat => render_ai_sidebar(
+                        ui,
+                        &mut self.ai_state,
+                        &self.settings.platform,
+                        active_tab,
+                        palette,
+                    ),
+                    RightPanelTab::Agent => {
+                        agent_action = render_agent_tab(
+                            ui,
+                            &mut self.agent_state,
+                            self.ai_state.session.as_ref(),
+                            &self.settings.platform,
+                            workspace_root,
+                            &self.tabs,
+                            palette,
+                        );
+                    }
+                    RightPanelTab::RemoteTasks => render_remote_tasks_tab(
+                        ui,
+                        &mut self.agent_state,
+                        self.ai_state.session.as_ref(),
+                        &self.settings.platform,
+                        palette,
+                    ),
+                }
             });
+
+        if let Some(AgentUiAction::RunApprovedCommand(cmd)) = agent_action
+            && let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf())
+        {
+            let ctx = ui.ctx().clone();
+            self.settings.show_bottom_panel = true;
+            self.bottom_tab = BottomTab::Terminal;
+            if let Err(err) = self.terminal.run_command(
+                &root,
+                &root,
+                &cmd,
+                creatingj_terminal::TerminalOrigin::AgentApproved,
+                move || ctx.request_repaint(),
+            ) {
+                self.status_notice = Some(format!("Erro ao executar comando: {err}"));
+            }
+        }
     }
 
     fn render_bottom_panel(&mut self, ui: &mut egui::Ui) {
@@ -788,6 +843,7 @@ impl eframe::App for StudioShellApp {
         self.ensure_mascot_texture(&ctx);
         self.search.poll_results();
         self.ai_state.poll_events();
+        self.agent_state.poll_events();
 
         self.render_top_bar(ui);
         self.render_status_bar(ui);

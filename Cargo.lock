@@ -713,6 +713,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-agent-bridge"
+version = "0.1.0"
+dependencies = [
+ "creatingj-ai-client",
+ "creatingj-text-buffer",
+ "creatingj-workspace",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "creatingj-ai-client"
 version = "0.1.0"
 dependencies = [
@@ -815,6 +826,7 @@ dependencies = [
 name = "creatingj-ui-shell"
 version = "0.1.0"
 dependencies = [
+ "creatingj-agent-bridge",
  "creatingj-ai-client",
  "creatingj-git-client",
  "creatingj-lsp-client",
