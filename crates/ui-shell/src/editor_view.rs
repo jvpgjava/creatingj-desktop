@@ -1,8 +1,10 @@
 use crate::to_color;
-use creatingj_settings::{EditorSettings, ThemePalette};
+use creatingj_settings::{EditorSettings, ThemeKind, ThemePalette};
+use creatingj_syntax::{LanguageId, LexerState, highlight_line, token_color};
 use creatingj_text_buffer::Point;
 use creatingj_text_editor::TextEditor;
 use creatingj_workspace::FileStamp;
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
     self, Color32, CornerRadius, Event, FontId, Frame, Key, Margin, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, Vec2,
@@ -10,18 +12,27 @@ use eframe::egui::{
 
 pub struct OpenTab {
     pub editor: TextEditor,
+    pub language: LanguageId,
     pub disk_stamp: Option<FileStamp>,
     pub external_conflict: bool,
 }
 
 impl OpenTab {
     pub fn from_editor(editor: TextEditor) -> Self {
+        let language = LanguageId::from_path(editor.file_path());
         let disk_stamp = editor.file_path().and_then(|p| FileStamp::capture(p).ok());
         Self {
             editor,
+            language,
             disk_stamp,
             external_conflict: false,
         }
+    }
+
+    pub fn from_editor_with_language(editor: TextEditor, language: LanguageId) -> Self {
+        let mut tab = Self::from_editor(editor);
+        tab.language = language;
+        tab
     }
 
     pub fn try_save_checked(&mut self, force_overwrite: bool) -> Result<SaveOutcome, String> {
@@ -198,6 +209,8 @@ pub fn paint_virtualized_rows(
     ui: &mut egui::Ui,
     active_idx: usize,
     editor: &mut TextEditor,
+    language: LanguageId,
+    theme: ThemeKind,
     cfg: &EditorSettings,
     palette: ThemePalette,
 ) {
@@ -225,6 +238,7 @@ pub fn paint_virtualized_rows(
             let count = row_range.end.saturating_sub(row_range.start);
             let visible = editor.viewport_lines(row_range.start, count);
             let avail_width = ui.available_width().max(480.0);
+            let mut lex_state = LexerState::default();
 
             for line in visible {
                 let (rect, response) =
@@ -269,12 +283,17 @@ pub fn paint_virtualized_rows(
                     );
                 }
 
-                painter.text(
-                    Pos2::new(text_origin_x, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
+                let (spans, next_state) = highlight_line(language, &line.text, lex_state);
+                lex_state = next_state;
+                paint_highlighted_line(
+                    ui,
+                    &painter,
+                    text_origin_x,
+                    rect,
                     &line.text,
-                    font_id.clone(),
-                    to_color(palette.text_primary),
+                    &spans,
+                    theme,
+                    &font_id,
                 );
 
                 if line.is_cursor_line {
@@ -302,6 +321,32 @@ pub fn paint_virtualized_rows(
     if let Some((pt, extend)) = clicked_point {
         editor.set_cursor_point(pt, extend);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_highlighted_line(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    text_origin_x: f32,
+    rect: Rect,
+    text: &str,
+    spans: &[creatingj_syntax::HighlightSpan],
+    theme: ThemeKind,
+    font_id: &FontId,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::default();
+    for span in spans {
+        if let Some(slice) = text.get(span.start..span.end) {
+            let color = to_color(token_color(theme, span.kind));
+            job.append(slice, 0.0, TextFormat::simple(font_id.clone(), color));
+        }
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let text_y = rect.center().y - (galley.size().y * 0.5);
+    painter.galley(Pos2::new(text_origin_x, text_y), galley, Color32::WHITE);
 }
 
 fn paint_caret(painter: &egui::Painter, caret_x: f32, rect: Rect, color: Color32) {

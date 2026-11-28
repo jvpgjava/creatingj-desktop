@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 creatingj-search = { path = "../search" }
 creatingj-settings = { path = "../settings" }
+creatingj-syntax = { path = "../syntax" }
 creatingj-telemetry = { path = "../telemetry" }
 creatingj-text-buffer = { path = "../text-buffer" }
 creatingj-text-editor = { path = "../text-editor" }

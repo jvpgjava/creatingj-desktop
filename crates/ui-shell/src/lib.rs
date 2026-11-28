@@ -2,6 +2,7 @@ mod editor_view;
 mod sidebar_view;
 
 use creatingj_settings::{Rgb, StudioSettings, ThemeKind};
+use creatingj_syntax::LanguageId;
 use creatingj_telemetry::LatencyTracker;
 use creatingj_text_buffer::Point;
 use creatingj_text_editor::TextEditor;
@@ -164,11 +165,13 @@ impl StudioShellApp {
     }
 
     pub fn open_new_scratch_editor(&mut self) {
-        let sample = "// CreatingJ Studio — Editor Rope Virtualizado\n// Não existe limite para sua imaginação.\n\nfn main() {\n    println!(\"CreatingJ Studio pronto!\");\n}\n";
-        self.tabs
-            .push(OpenTab::from_editor(TextEditor::from_text(sample, None)));
+        let sample = "// CreatingJ Studio — Editor Rope Virtualizado + Syntax Highlighting\n// Não existe limite para sua imaginação.\n\n#[derive(Debug)]\nstruct Projeto {\n    nome: String,\n    ativo: bool,\n}\n\nfn main() {\n    let studio = Projeto {\n        nome: \"CreatingJ\".to_owned(),\n        ativo: true,\n    };\n    println!(\"{studio:?}\");\n}\n";
+        self.tabs.push(OpenTab::from_editor_with_language(
+            TextEditor::from_text(sample, None),
+            LanguageId::Rust,
+        ));
         self.active_tab = Some(self.tabs.len() - 1);
-        self.status_notice = Some("Novo buffer aberto.".to_owned());
+        self.status_notice = Some("Novo buffer Rust aberto.".to_owned());
     }
 
     fn ensure_theme(&mut self, ctx: &egui::Context) {
@@ -308,10 +311,11 @@ impl StudioShellApp {
                             let pt = ed.cursor_point();
                             let dirty_flag = if ed.is_dirty() { "Modificado | " } else { "" };
                             format!(
-                                "{}Ln {}, Col {} | {} linhas | {} | UTF-8 | Frame: {:.2} ms",
+                                "{}Ln {}, Col {} | {} | {} linhas | {} | UTF-8 | Frame: {:.2} ms",
                                 dirty_flag,
                                 pt.line + 1,
                                 pt.col + 1,
+                                tab.language.display_name(),
                                 ed.len_lines(),
                                 ed.line_ending().as_label(),
                                 self.frame_tracker.last_ms()
@@ -487,6 +491,8 @@ impl StudioShellApp {
                             ui,
                             idx,
                             &mut tab.editor,
+                            tab.language,
+                            self.settings.theme,
                             &self.settings.editor,
                             palette,
                         );

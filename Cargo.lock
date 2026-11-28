@@ -460,6 +460,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-syntax"
+version = "0.1.0"
+dependencies = [
+ "creatingj-settings",
+]
+
+[[package]]
 name = "creatingj-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -488,6 +495,7 @@ version = "0.1.0"
 dependencies = [
  "creatingj-search",
  "creatingj-settings",
+ "creatingj-syntax",
  "creatingj-telemetry",
  "creatingj-text-buffer",
  "creatingj-text-editor",
