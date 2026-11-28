@@ -1,0 +1,13 @@
+[package]
+name = "creatingj-git-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+creatingj-workspace = { path = "../workspace" }
+thiserror.workspace = true

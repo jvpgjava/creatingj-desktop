@@ -1,4 +1,5 @@
 mod editor_view;
+mod git_terminal_view;
 mod sidebar_view;
 
 use creatingj_lsp_client::{
@@ -7,6 +8,7 @@ use creatingj_lsp_client::{
 use creatingj_settings::{Rgb, StudioSettings, ThemeKind};
 use creatingj_syntax::LanguageId;
 use creatingj_telemetry::LatencyTracker;
+use creatingj_terminal::TerminalSession;
 use creatingj_text_buffer::Point;
 use creatingj_text_editor::TextEditor;
 use creatingj_workspace::LazyFileTree;
@@ -15,6 +17,7 @@ use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, RichText,
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
+use git_terminal_view::{GitUiAction, GitUiState, render_git_tab, render_terminal_tab};
 use sidebar_view::{SearchState, SidebarAction, render_explorer_tab, render_search_tab};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -73,6 +76,10 @@ pub struct StudioShellApp {
     workspace_input: String,
     file_filter: String,
     search: SearchState,
+    git_state: GitUiState,
+    terminal: TerminalSession,
+    terminal_input: String,
+    output_text: String,
     lsp_client: Option<LspClient>,
     lsp_label: Option<String>,
     tabs: Vec<OpenTab>,
@@ -93,6 +100,10 @@ impl StudioShellApp {
             workspace_input: String::new(),
             file_filter: String::new(),
             search: SearchState::default(),
+            git_state: GitUiState::default(),
+            terminal: TerminalSession::new(),
+            terminal_input: String::new(),
+            output_text: String::new(),
             lsp_client: None,
             lsp_label: None,
             tabs: Vec::new(),
@@ -120,9 +131,11 @@ impl StudioShellApp {
 
     pub fn open_workspace(&mut self, root: PathBuf) {
         self.stop_lsp();
+        self.terminal.cancel();
         match LazyFileTree::open(root) {
             Ok(tree) => {
                 self.workspace_input = tree.root().display().to_string();
+                self.git_state.refresh(tree.root());
                 self.workspace_tree = Some(tree);
                 self.status_notice = Some("Workspace aberto em modo lazy.".to_owned());
             }
@@ -445,11 +458,21 @@ impl StudioShellApp {
                         );
                     }
                     SidebarTab::Git => {
-                        ui.label(
-                            RichText::new("Status e diff Git (F5)")
-                                .small()
-                                .color(to_color(palette.text_muted)),
-                        );
+                        let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                        if let Some(git_action) =
+                            render_git_tab(ui, &mut self.git_state, root, palette)
+                        {
+                            match git_action {
+                                GitUiAction::ShowDiff(diff) => {
+                                    self.output_text = diff;
+                                    self.settings.show_bottom_panel = true;
+                                    self.bottom_tab = BottomTab::Output;
+                                }
+                                GitUiAction::Notice(msg) => {
+                                    pending_action = Some(SidebarAction::Notice(msg));
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -519,19 +542,34 @@ impl StudioShellApp {
                 ui.separator();
                 match self.bottom_tab {
                     BottomTab::Terminal => {
-                        ui.label(
-                            RichText::new("PTY local isolado sob demanda (F5).")
-                                .small()
-                                .color(to_color(palette.text_muted)),
-                        );
+                        let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                        if let Some(msg) = render_terminal_tab(
+                            ui,
+                            &self.terminal,
+                            &mut self.terminal_input,
+                            root,
+                            palette,
+                        ) {
+                            self.status_notice = Some(msg);
+                        }
                     }
                     BottomTab::Problems => self.render_problems_tab(ui, palette),
                     BottomTab::Output => {
-                        ui.label(
-                            RichText::new("Logs redigidos sem segredos.")
-                                .small()
-                                .color(to_color(palette.text_muted)),
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("creatingj_output_scroll")
+                            .show(ui, |ui| {
+                                let text = if self.output_text.is_empty() {
+                                    "Logs redigidos e visualização de Git Diff aparecerão aqui."
+                                } else {
+                                    &self.output_text
+                                };
+                                ui.label(
+                                    RichText::new(text)
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                );
+                            });
                     }
                 }
             });

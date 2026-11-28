@@ -444,6 +444,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-git-client"
+version = "0.1.0"
+dependencies = [
+ "creatingj-workspace",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "creatingj-lsp-client"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +492,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-terminal"
+version = "0.1.0"
+dependencies = [
+ "creatingj-workspace",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "creatingj-text-buffer"
 version = "0.1.0"
 dependencies = [
@@ -503,11 +519,13 @@ dependencies = [
 name = "creatingj-ui-shell"
 version = "0.1.0"
 dependencies = [
+ "creatingj-git-client",
  "creatingj-lsp-client",
  "creatingj-search",
  "creatingj-settings",
  "creatingj-syntax",
  "creatingj-telemetry",
+ "creatingj-terminal",
  "creatingj-text-buffer",
  "creatingj-text-editor",
  "creatingj-workspace",

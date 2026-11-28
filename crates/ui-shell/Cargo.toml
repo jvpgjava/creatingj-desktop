@@ -9,11 +9,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+creatingj-git-client = { path = "../git-client" }
 creatingj-lsp-client = { path = "../lsp-client" }
 creatingj-search = { path = "../search" }
 creatingj-settings = { path = "../settings" }
 creatingj-syntax = { path = "../syntax" }
 creatingj-telemetry = { path = "../telemetry" }
+creatingj-terminal = { path = "../terminal" }
 creatingj-text-buffer = { path = "../text-buffer" }
 creatingj-text-editor = { path = "../text-editor" }
 creatingj-workspace = { path = "../workspace" }
