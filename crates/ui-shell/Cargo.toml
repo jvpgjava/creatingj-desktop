@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+creatingj-lsp-client = { path = "../lsp-client" }
 creatingj-search = { path = "../search" }
 creatingj-settings = { path = "../settings" }
 creatingj-syntax = { path = "../syntax" }

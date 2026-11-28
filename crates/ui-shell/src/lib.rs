@@ -1,6 +1,9 @@
 mod editor_view;
 mod sidebar_view;
 
+use creatingj_lsp_client::{
+    DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
+};
 use creatingj_settings::{Rgb, StudioSettings, ThemeKind};
 use creatingj_syntax::LanguageId;
 use creatingj_telemetry::LatencyTracker;
@@ -70,6 +73,8 @@ pub struct StudioShellApp {
     workspace_input: String,
     file_filter: String,
     search: SearchState,
+    lsp_client: Option<LspClient>,
+    lsp_label: Option<String>,
     tabs: Vec<OpenTab>,
     active_tab: Option<usize>,
     status_notice: Option<String>,
@@ -88,6 +93,8 @@ impl StudioShellApp {
             workspace_input: String::new(),
             file_filter: String::new(),
             search: SearchState::default(),
+            lsp_client: None,
+            lsp_label: None,
             tabs: Vec::new(),
             active_tab: None,
             status_notice: None,
@@ -112,6 +119,7 @@ impl StudioShellApp {
     }
 
     pub fn open_workspace(&mut self, root: PathBuf) {
+        self.stop_lsp();
         match LazyFileTree::open(root) {
             Ok(tree) => {
                 self.workspace_input = tree.root().display().to_string();
@@ -160,6 +168,63 @@ impl StudioShellApp {
             }
             Err(err) => {
                 self.status_notice = Some(format!("Erro ao abrir arquivo: {err}"));
+            }
+        }
+    }
+
+    pub fn stop_lsp(&mut self) {
+        if let Some(client) = self.lsp_client.take() {
+            client.shutdown();
+        }
+        self.lsp_label = None;
+    }
+
+    pub fn start_lsp_for_active(&mut self) {
+        let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) else {
+            self.status_notice =
+                Some("Abra um workspace antes de iniciar um servidor LSP.".to_owned());
+            return;
+        };
+        let lang = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .map_or(LanguageId::Rust, |t| t.language);
+        let Some(spec) = default_server_for_language(lang) else {
+            self.status_notice = Some(format!(
+                "Nenhum servidor LSP padrão configurado para {}.",
+                lang.display_name()
+            ));
+            return;
+        };
+
+        self.stop_lsp();
+        match LspClient::spawn(&spec, &root) {
+            Ok(client) => {
+                if let Err(err) = client.initialize(&root, std::time::Duration::from_secs(4)) {
+                    client.shutdown();
+                    self.status_notice =
+                        Some(format!("Falha no handshake LSP ({}): {err}", spec.program));
+                    return;
+                }
+                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i))
+                    && let Some(path) = tab.editor.file_path()
+                {
+                    let _ = client.did_open(
+                        path,
+                        spec.language_id,
+                        1,
+                        &tab.editor.buffer().to_lf_string(),
+                    );
+                }
+                self.lsp_label = Some(spec.program.clone());
+                self.lsp_client = Some(client);
+                self.status_notice = Some(format!("LSP {} conectado sob demanda.", spec.program));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!(
+                    "Não foi possível iniciar '{}' no PATH: {err}",
+                    spec.program
+                ));
             }
         }
     }
@@ -452,17 +517,104 @@ impl StudioShellApp {
                     ui.selectable_value(&mut self.bottom_tab, BottomTab::Output, "Saída");
                 });
                 ui.separator();
-                let placeholder = match self.bottom_tab {
-                    BottomTab::Terminal => "PTY local isolado sob demanda (F5).",
-                    BottomTab::Problems => "Diagnósticos LSP em tempo real (F4).",
-                    BottomTab::Output => "Logs redigidos sem segredos.",
-                };
+                match self.bottom_tab {
+                    BottomTab::Terminal => {
+                        ui.label(
+                            RichText::new("PTY local isolado sob demanda (F5).")
+                                .small()
+                                .color(to_color(palette.text_muted)),
+                        );
+                    }
+                    BottomTab::Problems => self.render_problems_tab(ui, palette),
+                    BottomTab::Output => {
+                        ui.label(
+                            RichText::new("Logs redigidos sem segredos.")
+                                .small()
+                                .color(to_color(palette.text_muted)),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn render_problems_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: creatingj_settings::ThemePalette,
+    ) {
+        let mut jump_target: Option<(PathBuf, usize, usize)> = None;
+        let mut want_start = false;
+        let mut want_stop = false;
+
+        ui.horizontal(|ui| {
+            if let Some(name) = &self.lsp_label {
                 ui.label(
-                    RichText::new(placeholder)
+                    RichText::new(format!("LSP ativo: {name}"))
+                        .small()
+                        .color(to_color(palette.success)),
+                );
+                if ui.small_button("Parar LSP").clicked() {
+                    want_stop = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new("LSP sob demanda (desligado em idle)")
                         .small()
                         .color(to_color(palette.text_muted)),
                 );
-            });
+                if ui.small_button("Iniciar LSP").clicked() {
+                    want_start = true;
+                }
+            }
+        });
+
+        if want_stop {
+            self.stop_lsp();
+            self.status_notice = Some("Servidor LSP encerrado.".to_owned());
+        } else if want_start {
+            self.start_lsp_for_active();
+        }
+
+        if let Some(client) = &self.lsp_client {
+            let diags = client.all_diagnostics();
+            if diags.is_empty() {
+                ui.label(
+                    RichText::new("Nenhum diagnóstico reportado.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("creatingj_lsp_diags")
+                    .show(ui, |ui| {
+                        for d in diags {
+                            let color = match d.severity {
+                                DiagnosticSeverity::Error => to_color(palette.danger),
+                                DiagnosticSeverity::Warning => to_color(palette.warning),
+                                _ => to_color(palette.text_muted),
+                            };
+                            let label = format!(
+                                "[{}] L{}:C{} — {}",
+                                d.severity.label(),
+                                d.line + 1,
+                                d.character + 1,
+                                d.message
+                            );
+                            if ui
+                                .selectable_label(false, RichText::new(label).small().color(color))
+                                .clicked()
+                                && let Some(path) = file_uri_to_path(&d.uri)
+                            {
+                                jump_target = Some((path, d.line, d.character));
+                            }
+                        }
+                    });
+            }
+        }
+
+        if let Some((path, line, col)) = jump_target {
+            self.open_file_at(path, Some(line), Some(col));
+        }
     }
 
     fn render_center_workspace(&mut self, ui: &mut egui::Ui) {

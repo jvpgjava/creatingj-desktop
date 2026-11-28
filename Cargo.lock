@@ -444,6 +444,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-lsp-client"
+version = "0.1.0"
+dependencies = [
+ "creatingj-syntax",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "creatingj-search"
 version = "0.1.0"
 dependencies = [
@@ -493,6 +503,7 @@ dependencies = [
 name = "creatingj-ui-shell"
 version = "0.1.0"
 dependencies = [
+ "creatingj-lsp-client",
  "creatingj-search",
  "creatingj-settings",
  "creatingj-syntax",

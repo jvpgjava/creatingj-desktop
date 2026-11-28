@@ -8,6 +8,7 @@ members = [
     "crates/workspace",
     "crates/search",
     "crates/syntax",
+    "crates/lsp-client",
     "crates/ui-shell",
     "crates/desktop-app",
 ]
