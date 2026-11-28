@@ -1,6 +1,9 @@
+mod ai_panel_view;
 mod editor_view;
 mod git_terminal_view;
 mod sidebar_view;
+
+use ai_panel_view::{AiPanelState, render_ai_sidebar};
 
 use creatingj_lsp_client::{
     DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
@@ -76,6 +79,7 @@ pub struct StudioShellApp {
     workspace_input: String,
     file_filter: String,
     search: SearchState,
+    ai_state: AiPanelState,
     git_state: GitUiState,
     terminal: TerminalSession,
     terminal_input: String,
@@ -100,6 +104,7 @@ impl StudioShellApp {
             workspace_input: String::new(),
             file_filter: String::new(),
             search: SearchState::default(),
+            ai_state: AiPanelState::default(),
             git_state: GitUiState::default(),
             terminal: TerminalSession::new(),
             terminal_input: String::new(),
@@ -486,15 +491,16 @@ impl StudioShellApp {
         }
     }
 
-    fn render_ai_panel(&self, ui: &mut egui::Ui) {
+    fn render_ai_panel(&mut self, ui: &mut egui::Ui) {
         if !self.settings.show_ai_panel {
             return;
         }
         let palette = self.settings.theme.palette();
+        let active_tab = self.active_tab.and_then(|i| self.tabs.get(i));
         egui::Panel::right("creatingj_ai_panel")
-            .default_size(300.0)
-            .min_size(220.0)
-            .max_size(520.0)
+            .default_size(320.0)
+            .min_size(240.0)
+            .max_size(540.0)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_panel))
@@ -502,18 +508,12 @@ impl StudioShellApp {
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Assistente CreatingJ")
-                        .strong()
-                        .color(to_color(palette.text_primary)),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "O editor funciona 100% offline. O chat IA e as aprovações do agente se conectam ao backend CreatingJ somente quando você autenticar via PKCE (F6/F7).",
-                    )
-                    .small()
-                    .color(to_color(palette.text_muted)),
+                render_ai_sidebar(
+                    ui,
+                    &mut self.ai_state,
+                    &self.settings.platform,
+                    active_tab,
+                    palette,
                 );
             });
     }
@@ -787,6 +787,7 @@ impl eframe::App for StudioShellApp {
         self.ensure_theme(&ctx);
         self.ensure_mascot_texture(&ctx);
         self.search.poll_results();
+        self.ai_state.poll_events();
 
         self.render_top_bar(ui);
         self.render_status_bar(ui);

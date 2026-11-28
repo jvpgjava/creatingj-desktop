@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+creatingj-ai-client = { path = "../ai-client" }
 creatingj-git-client = { path = "../git-client" }
 creatingj-lsp-client = { path = "../lsp-client" }
 creatingj-search = { path = "../search" }
@@ -21,3 +22,4 @@ creatingj-text-editor = { path = "../text-editor" }
 creatingj-workspace = { path = "../workspace" }
 eframe.workspace = true
 image.workspace = true
+webbrowser.workspace = true

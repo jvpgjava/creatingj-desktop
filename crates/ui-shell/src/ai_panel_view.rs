@@ -1,0 +1,730 @@
+use crate::editor_view::OpenTab;
+use crate::to_color;
+use creatingj_ai_client::models::{ConversationSummary, CurrentUser};
+use creatingj_ai_client::redact::redact_secrets;
+use creatingj_ai_client::storage::{CredentialStore, OsKeyringStore, StoredSession};
+use creatingj_ai_client::{CreatingJApiClient, login_via_pkce, restore_or_refresh_session};
+use creatingj_settings::{PlatformSettings, ThemePalette};
+use creatingj_workspace::is_sensitive_relative_path;
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct ChatMessageItem {
+    pub role: String,
+    pub content: String,
+    pub tokens: Option<i32>,
+}
+
+enum AiWorkerEvent {
+    AuthReady {
+        session: StoredSession,
+        user: CurrentUser,
+        conversations: Vec<ConversationSummary>,
+    },
+    SignedOut,
+    ConversationsLoaded(Vec<ConversationSummary>),
+    HistoryLoaded {
+        conversation_id: String,
+        messages: Vec<ChatMessageItem>,
+    },
+    ConversationCreated(ConversationSummary),
+    GenerationStarted(String),
+    Delta(String),
+    StreamFinished {
+        total_tokens: Option<i32>,
+    },
+    Error(String),
+}
+
+pub struct EditorContextPreview {
+    pub label: String,
+    pub payload: String,
+}
+
+pub struct AiPanelState {
+    pub session: Option<StoredSession>,
+    pub user: Option<CurrentUser>,
+    pub conversations: Vec<ConversationSummary>,
+    pub active_conversation_id: Option<String>,
+    pub messages: Vec<ChatMessageItem>,
+    pub prompt_input: String,
+    pub include_editor_context: bool,
+    pub busy_auth: bool,
+    pub streaming: bool,
+    pub active_generation_id: Option<String>,
+    pub status_line: String,
+    pub error_line: Option<String>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    rx: Option<Receiver<AiWorkerEvent>>,
+}
+
+impl Default for AiPanelState {
+    fn default() -> Self {
+        Self {
+            session: None,
+            user: None,
+            conversations: Vec::new(),
+            active_conversation_id: None,
+            messages: Vec::new(),
+            prompt_input: String::new(),
+            include_editor_context: true,
+            busy_auth: false,
+            streaming: false,
+            active_generation_id: None,
+            status_line: "Offline — entre via PKCE para usar a IA.".to_owned(),
+            error_line: None,
+            cancel_flag: None,
+            rx: None,
+        }
+    }
+}
+
+impl AiPanelState {
+    pub fn poll_events(&mut self) {
+        let mut drained = Vec::new();
+        let mut closed = false;
+        if let Some(rx) = &self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => drained.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            self.rx = None;
+            self.busy_auth = false;
+            self.streaming = false;
+        }
+        for ev in drained {
+            self.apply_event(ev);
+        }
+    }
+
+    fn apply_event(&mut self, event: AiWorkerEvent) {
+        match event {
+            AiWorkerEvent::AuthReady {
+                session,
+                user,
+                conversations,
+            } => {
+                self.status_line = format!("Conectado: {}", user.display_name);
+                self.session = Some(session);
+                self.user = Some(user);
+                self.conversations = conversations;
+                self.busy_auth = false;
+                self.error_line = None;
+            }
+            AiWorkerEvent::SignedOut => {
+                self.session = None;
+                self.user = None;
+                self.conversations.clear();
+                self.active_conversation_id = None;
+                self.messages.clear();
+                self.busy_auth = false;
+                self.streaming = false;
+                "Desconectado.".clone_into(&mut self.status_line);
+                self.error_line = None;
+            }
+            AiWorkerEvent::ConversationsLoaded(items) => {
+                self.conversations = items;
+                "Conversas sincronizadas.".clone_into(&mut self.status_line);
+            }
+            AiWorkerEvent::HistoryLoaded {
+                conversation_id,
+                messages,
+            } => {
+                self.active_conversation_id = Some(conversation_id);
+                self.messages = messages;
+                self.error_line = None;
+            }
+            AiWorkerEvent::ConversationCreated(conv) => {
+                self.active_conversation_id = Some(conv.id.clone());
+                self.conversations.insert(0, conv);
+            }
+            AiWorkerEvent::GenerationStarted(gen_id) => {
+                self.active_generation_id = Some(gen_id);
+            }
+            AiWorkerEvent::Delta(chunk) => {
+                if let Some(last) = self.messages.last_mut()
+                    && last.role == "ASSISTANT"
+                {
+                    last.content.push_str(&chunk);
+                }
+            }
+            AiWorkerEvent::StreamFinished { total_tokens } => {
+                if let Some(last) = self.messages.last_mut()
+                    && last.role == "ASSISTANT"
+                {
+                    last.tokens = total_tokens;
+                }
+                self.streaming = false;
+                self.active_generation_id = None;
+                self.cancel_flag = None;
+                "Pronto.".clone_into(&mut self.status_line);
+            }
+            AiWorkerEvent::Error(msg) => {
+                self.busy_auth = false;
+                self.streaming = false;
+                self.active_generation_id = None;
+                self.cancel_flag = None;
+                self.error_line = Some(redact_secrets(&msg));
+            }
+        }
+    }
+
+    pub fn trigger_login(&mut self, cfg: &PlatformSettings, ctx: egui::Context) {
+        self.busy_auth = true;
+        self.error_line = None;
+        "Aguardando confirmação PKCE no navegador...".clone_into(&mut self.status_line);
+        let api_url = cfg.api_base_url.clone();
+        let web_url = cfg.web_app_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let store = OsKeyringStore;
+            let result = CreatingJApiClient::new(&api_url).and_then(|api| {
+                let (session, user) = login_via_pkce(
+                    &api,
+                    &web_url,
+                    &store,
+                    |url| webbrowser::open(url).map_err(|e| e.to_string()),
+                    Duration::from_secs(180),
+                )?;
+                let convs = api
+                    .list_conversations(&session.access_token)
+                    .map_or_else(|_| Vec::new(), |p| p.items);
+                Ok((session, user, convs))
+            });
+            match result {
+                Ok((session, user, conversations)) => {
+                    let _ = tx.send(AiWorkerEvent::AuthReady {
+                        session,
+                        user,
+                        conversations,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_restore(&mut self, cfg: &PlatformSettings, ctx: egui::Context) {
+        self.busy_auth = true;
+        self.error_line = None;
+        "Verificando cofre do sistema...".clone_into(&mut self.status_line);
+        let api_url = cfg.api_base_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let store = OsKeyringStore;
+            let result = CreatingJApiClient::new(&api_url).and_then(|api| {
+                if let Some((session, user)) = restore_or_refresh_session(&api, &store)? {
+                    let convs = api
+                        .list_conversations(&session.access_token)
+                        .map_or_else(|_| Vec::new(), |p| p.items);
+                    Ok(Some((session, user, convs)))
+                } else {
+                    Ok(None)
+                }
+            });
+            match result {
+                Ok(Some((session, user, conversations))) => {
+                    let _ = tx.send(AiWorkerEvent::AuthReady {
+                        session,
+                        user,
+                        conversations,
+                    });
+                }
+                Ok(None) => {
+                    let _ = tx.send(AiWorkerEvent::SignedOut);
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_logout(&mut self, cfg: &PlatformSettings, ctx: egui::Context) {
+        self.cancel_stream(cfg);
+        let api_url = cfg.api_base_url.clone();
+        let token = self.session.as_ref().map(|s| s.access_token.clone());
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            if let Some(tok) = token
+                && let Ok(api) = CreatingJApiClient::new(&api_url)
+            {
+                let _ = api.logout(&tok);
+            }
+            let _ = OsKeyringStore.clear();
+            let _ = tx.send(AiWorkerEvent::SignedOut);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_send(
+        &mut self,
+        cfg: &PlatformSettings,
+        context_prefix: Option<String>,
+        ctx: egui::Context,
+    ) {
+        let prompt = self.prompt_input.trim().to_owned();
+        if prompt.is_empty() || self.streaming {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.error_line = Some("Faça login PKCE antes de enviar mensagens.".to_owned());
+            return;
+        };
+
+        self.prompt_input.clear();
+        self.error_line = None;
+        self.streaming = true;
+        "Recebendo resposta via SSE...".clone_into(&mut self.status_line);
+        self.messages.push(ChatMessageItem {
+            role: "USER".to_owned(),
+            content: prompt.clone(),
+            tokens: None,
+        });
+        self.messages.push(ChatMessageItem {
+            role: "ASSISTANT".to_owned(),
+            content: String::new(),
+            tokens: None,
+        });
+
+        let effective = match context_prefix {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}\n\n{prompt}"),
+            _ => prompt.clone(),
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        let api_url = cfg.api_base_url.clone();
+        let existing_conv = self.active_conversation_id.clone();
+
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                let conv_id = if let Some(id) = existing_conv {
+                    id
+                } else {
+                    let title: String = prompt
+                        .lines()
+                        .next()
+                        .unwrap_or("Nova conversa")
+                        .chars()
+                        .take(60)
+                        .collect();
+                    let created = api.create_conversation(&session.access_token, &title)?;
+                    let id = created.id.clone();
+                    let _ = tx.send(AiWorkerEvent::ConversationCreated(created));
+                    ctx.request_repaint();
+                    id
+                };
+
+                let mut total_tokens = None;
+                let mut sent_gen = false;
+                api.stream_message(&session.access_token, &conv_id, &effective, &cancel, |ev| {
+                    if !sent_gen && !ev.generation_id.is_empty() {
+                        sent_gen = true;
+                        let _ = tx.send(AiWorkerEvent::GenerationStarted(ev.generation_id));
+                    }
+                    if let Some(delta) = ev.delta
+                        && !delta.is_empty()
+                    {
+                        let _ = tx.send(AiWorkerEvent::Delta(delta));
+                        ctx.request_repaint();
+                    }
+                    if ev.total_tokens.is_some() {
+                        total_tokens = ev.total_tokens;
+                    }
+                })?;
+                Ok(total_tokens)
+            });
+
+            match res {
+                Ok(total_tokens) => {
+                    let _ = tx.send(AiWorkerEvent::StreamFinished { total_tokens });
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn cancel_stream(&mut self, cfg: &PlatformSettings) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let (Some(session), Some(conv_id), Some(gen_id)) = (
+            self.session.clone(),
+            self.active_conversation_id.clone(),
+            self.active_generation_id.clone(),
+        ) {
+            let api_url = cfg.api_base_url.clone();
+            thread::spawn(move || {
+                if let Ok(api) = CreatingJApiClient::new(&api_url) {
+                    let _ = api.cancel_generation(&session.access_token, &conv_id, &gen_id);
+                }
+            });
+        }
+        self.streaming = false;
+        "Geração cancelada.".clone_into(&mut self.status_line);
+    }
+
+    pub fn load_conversation(
+        &mut self,
+        cfg: &PlatformSettings,
+        conv_id: String,
+        ctx: egui::Context,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let api_url = cfg.api_base_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url)
+                .and_then(|api| api.get_conversation(&session.access_token, &conv_id));
+            match res {
+                Ok(hist) => {
+                    let mut msgs = hist.messages;
+                    msgs.sort_by_key(|m| m.sequence_num);
+                    let mapped = msgs
+                        .into_iter()
+                        .map(|m| ChatMessageItem {
+                            role: m.role.to_ascii_uppercase(),
+                            content: m.content,
+                            tokens: None,
+                        })
+                        .collect();
+                    let _ = tx.send(AiWorkerEvent::HistoryLoaded {
+                        conversation_id: hist.conversation.id,
+                        messages: mapped,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn refresh_conversations(&mut self, cfg: &PlatformSettings, ctx: egui::Context) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let api_url = cfg.api_base_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url)
+                .and_then(|api| api.list_conversations(&session.access_token));
+            match res {
+                Ok(page) => {
+                    let _ = tx.send(AiWorkerEvent::ConversationsLoaded(page.items));
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+}
+
+pub fn build_editor_context_preview(
+    tab: Option<&OpenTab>,
+    max_bytes: usize,
+) -> Result<Option<EditorContextPreview>, String> {
+    let Some(tab) = tab else {
+        return Ok(None);
+    };
+    let rel_name = tab.editor.title();
+    if let Some(path) = tab.editor.file_path() {
+        let s = path.to_string_lossy();
+        if is_sensitive_relative_path(&s) {
+            return Err(format!(
+                "Arquivo sensível bloqueado para envio à IA: {rel_name}"
+            ));
+        }
+    }
+    let selected = tab.editor.selected_text();
+    let (raw, label) = if selected.trim().is_empty() {
+        (
+            tab.editor.buffer().to_lf_string(),
+            format!("Arquivo ativo: {rel_name}"),
+        )
+    } else {
+        let r = tab.editor.selection().range();
+        let p1 = tab.editor.buffer().char_to_point(r.start).line + 1;
+        let p2 = tab.editor.buffer().char_to_point(r.end).line + 1;
+        (selected, format!("Seleção em {rel_name} (L{p1}-L{p2})"))
+    };
+
+    let safe = redact_secrets(&raw);
+    let clipped = if safe.len() <= max_bytes {
+        safe
+    } else {
+        let mut end = max_bytes.max(512);
+        while end > 0 && !safe.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n/* [truncado ao limite configurado] */", &safe[..end])
+    };
+    let bytes = clipped.len();
+    let payload = format!(
+        "Contexto do CreatingJ Studio ({label}):\n```{}\n{clipped}\n```",
+        tab.language.display_name().to_ascii_lowercase()
+    );
+    Ok(Some(EditorContextPreview {
+        label: format!("{label} ({bytes} bytes)"),
+        payload,
+    }))
+}
+
+pub fn render_ai_sidebar(
+    ui: &mut egui::Ui,
+    state: &mut AiPanelState,
+    platform_cfg: &PlatformSettings,
+    active_tab: Option<&OpenTab>,
+    palette: ThemePalette,
+) {
+    render_ai_auth_bar(ui, state, platform_cfg, palette);
+    ui.separator();
+
+    if state.user.is_some() {
+        render_ai_conversations_bar(ui, state, platform_cfg);
+        ui.separator();
+    }
+
+    if let Some(err) = &state.error_line {
+        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+    }
+    ui.label(
+        RichText::new(&state.status_line)
+            .small()
+            .color(to_color(palette.text_muted)),
+    );
+    ui.add_space(4.0);
+
+    let msg_height = (ui.available_height() - 150.0).max(120.0);
+    ScrollArea::vertical()
+        .id_salt("creatingj_ai_messages")
+        .max_height(msg_height)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            if state.messages.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Nenhuma mensagem ainda. O editor continua 100% funcional offline.",
+                    )
+                    .small()
+                    .color(to_color(palette.text_muted)),
+                );
+            }
+            for msg in &state.messages {
+                render_chat_bubble(ui, msg, palette);
+                ui.add_space(6.0);
+            }
+        });
+
+    ui.separator();
+    render_ai_composer(ui, state, platform_cfg, active_tab, palette);
+}
+
+fn render_ai_auth_bar(
+    ui: &mut egui::Ui,
+    state: &mut AiPanelState,
+    cfg: &PlatformSettings,
+    palette: ThemePalette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Assistente CreatingJ")
+                .strong()
+                .color(to_color(palette.text_primary)),
+        );
+        if state.user.is_some() {
+            if ui.small_button("Sair").clicked() {
+                state.trigger_logout(cfg, ui.ctx().clone());
+            }
+        } else {
+            if ui
+                .add_enabled(!state.busy_auth, egui::Button::new("Entrar (PKCE)").small())
+                .clicked()
+            {
+                state.trigger_login(cfg, ui.ctx().clone());
+            }
+            if ui
+                .add_enabled(!state.busy_auth, egui::Button::new("Restaurar").small())
+                .clicked()
+            {
+                state.trigger_restore(cfg, ui.ctx().clone());
+            }
+        }
+    });
+}
+
+fn render_ai_conversations_bar(
+    ui: &mut egui::Ui,
+    state: &mut AiPanelState,
+    cfg: &PlatformSettings,
+) {
+    let mut selected_to_load: Option<String> = None;
+    ui.horizontal(|ui| {
+        if ui.small_button("Nova").clicked() {
+            state.active_conversation_id = None;
+            state.messages.clear();
+            "Nova conversa pronta.".clone_into(&mut state.status_line);
+        }
+        if ui.small_button("Atualizar").clicked() {
+            state.refresh_conversations(cfg, ui.ctx().clone());
+        }
+    });
+    if !state.conversations.is_empty() {
+        let current_title = state
+            .active_conversation_id
+            .as_deref()
+            .and_then(|id| state.conversations.iter().find(|c| c.id == id))
+            .map_or("Nova conversa", |c| c.title.as_str());
+        egui::ComboBox::from_id_salt("creatingj_conv_select")
+            .selected_text(current_title)
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for conv in &state.conversations {
+                    let is_sel = state.active_conversation_id.as_deref() == Some(conv.id.as_str());
+                    if ui.selectable_label(is_sel, &conv.title).clicked() && !is_sel {
+                        selected_to_load = Some(conv.id.clone());
+                    }
+                }
+            });
+    }
+    if let Some(id) = selected_to_load {
+        state.load_conversation(cfg, id, ui.ctx().clone());
+    }
+}
+
+fn render_chat_bubble(ui: &mut egui::Ui, msg: &ChatMessageItem, palette: ThemePalette) {
+    let is_user = msg.role == "USER";
+    let bg = if is_user {
+        to_color(palette.bg_elevated)
+    } else {
+        to_color(palette.bg_editor)
+    };
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let role_header = match (is_user, msg.tokens) {
+                (true, _) => "Você".to_owned(),
+                (false, Some(t)) => format!("CreatingJ ({t} tokens)"),
+                (false, None) => "CreatingJ".to_owned(),
+            };
+            ui.label(
+                RichText::new(role_header)
+                    .small()
+                    .strong()
+                    .color(to_color(if is_user {
+                        palette.accent
+                    } else {
+                        palette.success
+                    })),
+            );
+            ui.label(
+                RichText::new(&msg.content)
+                    .small()
+                    .color(to_color(palette.text_primary)),
+            );
+        });
+}
+
+fn render_ai_composer(
+    ui: &mut egui::Ui,
+    state: &mut AiPanelState,
+    cfg: &PlatformSettings,
+    active_tab: Option<&OpenTab>,
+    palette: ThemePalette,
+) {
+    ui.checkbox(
+        &mut state.include_editor_context,
+        "Anexar contexto do editor",
+    );
+
+    let mut context_payload: Option<String> = None;
+    if state.include_editor_context {
+        match build_editor_context_preview(active_tab, cfg.max_context_bytes) {
+            Ok(Some(preview)) => {
+                ui.label(
+                    RichText::new(format!("Destino: {} ({})", cfg.api_base_url, preview.label))
+                        .small()
+                        .color(to_color(palette.accent)),
+                );
+                context_payload = Some(preview.payload);
+            }
+            Ok(None) => {
+                ui.label(
+                    RichText::new("Nenhum arquivo aberto para anexar.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+            }
+            Err(blocked_msg) => {
+                ui.label(
+                    RichText::new(blocked_msg)
+                        .small()
+                        .color(to_color(palette.warning)),
+                );
+            }
+        }
+    }
+
+    ui.add_enabled(
+        state.user.is_some() && !state.streaming,
+        TextEdit::multiline(&mut state.prompt_input)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text("Pergunte à CreatingJ..."),
+    );
+
+    ui.horizontal(|ui| {
+        if state.streaming {
+            if ui.button("Parar").clicked() {
+                state.cancel_stream(cfg);
+            }
+        } else if ui
+            .add_enabled(state.user.is_some(), egui::Button::new("Enviar"))
+            .clicked()
+        {
+            state.trigger_send(cfg, context_payload, ui.ctx().clone());
+        }
+    });
+}
