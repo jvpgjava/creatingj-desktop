@@ -444,6 +444,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-search"
+version = "0.1.0"
+dependencies = [
+ "creatingj-workspace",
+]
+
+[[package]]
 name = "creatingj-settings"
 version = "0.1.0"
 dependencies = [
@@ -479,12 +486,21 @@ dependencies = [
 name = "creatingj-ui-shell"
 version = "0.1.0"
 dependencies = [
+ "creatingj-search",
  "creatingj-settings",
  "creatingj-telemetry",
  "creatingj-text-buffer",
  "creatingj-text-editor",
+ "creatingj-workspace",
  "eframe",
  "image",
+]
+
+[[package]]
+name = "creatingj-workspace"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

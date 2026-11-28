@@ -5,6 +5,8 @@ members = [
     "crates/telemetry",
     "crates/text-buffer",
     "crates/text-editor",
+    "crates/workspace",
+    "crates/search",
     "crates/ui-shell",
     "crates/desktop-app",
 ]
