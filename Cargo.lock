@@ -743,6 +743,7 @@ name = "creatingj-desktop-app"
 version = "0.1.0"
 dependencies = [
  "creatingj-settings",
+ "creatingj-syntax",
  "creatingj-telemetry",
  "creatingj-text-buffer",
  "creatingj-ui-shell",

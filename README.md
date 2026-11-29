@@ -17,10 +17,11 @@
 ## Sumário
 
 - [Visão geral](#visão-geral)
-- [Decisão de engine gráfica (F0)](#decisão-de-engine-gráfica-f0)
-- [Baseline medido (F0)](#baseline-medido-f0)
-- [Arquitetura do Workspace](#arquitetura-do-workspace)
-- [Build, execução e testes](#build-execução-e-testes)
+- [Funcionalidades](#funcionalidades)
+- [Decisão de engine gráfica](#decisão-de-engine-gráfica)
+- [Benchmarks reais medidos](#benchmarks-reais-medidos)
+- [Arquitetura do Workspace (14 crates)](#arquitetura-do-workspace-14-crates)
+- [Build, instalação e uso](#build-instalação-e-uso)
 - [Segurança por padrão](#segurança-por-padrão)
 - [Autor](#autor)
 
@@ -28,31 +29,48 @@
 
 ## Visão geral
 
-O **CreatingJ Studio** é uma IDE própria em Rust focada em edição rápida offline, com integração opcional à plataforma **CreatingJ** (`/api/v1`) e ao runner local (`creatingj-agent`). Nenhuma dependência de Electron, Chromium ou runtime pesado.
+O **CreatingJ Studio** é uma IDE própria em Rust focada em edição rápida 100% offline, com integração opcional à plataforma **CreatingJ** (`/api/v1`) e aprovação segura de execuções de agente e tarefas remotas (Mobile/Web). Zero Electron, zero Chromium, zero runtime pesado.
 
 ---
 
-## Decisão de engine gráfica (F0)
+## Funcionalidades
+
+- **Editor Rope Virtualizado (`ropey`):** edita arquivos de 100k+ linhas em microssegundos, preserva `LF`/`CRLF`, realiza `save_atomic` (temp + rename), possui Undo/Redo limitado e pinta apenas as linhas visíveis na viewport.
+- **Workspace Lazy & Conflitos Externos:** expande diretórios sob demanda ignorando pastas pesadas (`.git`, `target`, `node_modules`, `build`, `.gradle`), bloqueia path traversal e detecta alterações externas no disco antes de sobrescrever (`Recarregar` ou `Sobrescrever`).
+- **Busca Incremental em Background:** ignora binários, pastas pesadas e arquivos sensíveis sem travar a UI, com salto direto para arquivo/linha/coluna.
+- **Syntax Highlighting Multi-Linguagem (Paleta Zed Dark & Light):** Rust, Java, Kotlin, TypeScript/JS, Python, JSON, YAML, TOML, SQL e Markdown em Rust puro (sem FFI/segfaults).
+- **LSP JSON-RPC sob demanda:** diagnósticos, hover, completions, go-to-definition, timeouts com `$/cancelRequest` e encerramento garantido de subprocessos ao trocar workspace ou sair.
+- **Terminal Isolado & Git Seguro:** terminal preso ao workspace com ring buffer limitado e distinção visual `[MANUAL]` vs `[AGENTE APROVADO]`; cliente Git com branch, status, diff limitado e stage/unstage seguros.
+- **Chat IA (PKCE + Cofre do SO) & Agente / Tarefas Remotas:** login PKCE `S256` com tokens no cofre nativo do SO (`keyring` v4), streaming SSE UTF-8 com cancelamento, preview explícito do contexto enviado, política local determinística bloqueando comandos/patches perigosos e aprovação de tarefas remotas disparadas pelo Mobile/Web.
+
+---
+
+## Decisão de engine gráfica
 
 | Critério | GPUI (Zed) | `eframe` 0.37 (`egui` + `glow`) — **Escolhida** |
 | :--- | :--- | :--- |
 | Requisitos de GPU | Vulkan / DirectX 12 / Metal | OpenGL leve (`glow`, `multisampling = 0`) — roda em GPUs integradas antigas e Mesa software |
 | Consumo em repouso | Pipeline GPU retido + shader cache | **Reativo event-driven (0% CPU em idle)** — zero redraw contínuo |
-| Portabilidade & Build | Dependências pesadas por SO / pins frequentes | Pure Rust, MIT/Apache-2.0, compila rápido em Windows, Linux e macOS |
-| Desacoplamento | Acoplamento forte ao toolkit | Crates de domínio (`settings`, `telemetry`, `text-buffer`, `workspace`, `syntax`, `lsp`, `ai-client`) 100% independentes da UI |
+| Portabilidade & Build | Dependências pesadas por SO / pins frequentes | Pure Rust, MIT/Apache-2.0, binário único leve em Windows, Linux e macOS |
+| Desacoplamento | Acoplamento forte ao toolkit | Todas as 12 crates de domínio são 100% independentes do toolkit gráfico |
 
 ---
 
-## Baseline medido (F0)
+## Benchmarks reais medidos
 
-Medido em `windows/x86_64` com binário `--release` (`opt-level = "s"`, `lto = "thin"`, `strip = true`):
+Medidos em `windows/x86_64` com binário `--release` (`opt-level = "s"`, `lto = "thin"`, `strip = true`):
 
-- **Tamanho do binário único (com mascote embutido):** `5.31 MB`
-- **Inicialização fria + decodificação do mascote:** `14.9 ms` (`14.935 µs`)
-- **RSS do processo no baseline:** `9.460 KiB` (~`9.24 MB`)
-- **Modo em repouso:** `event-driven` (`0% CPU idle`, sem loop de animação contínua)
+| Métrica | Resultado medido (`0.1.0`) |
+| :--- | :--- |
+| Binário único (`creatingj-studio.exe`, com mascote 3D embutido) | **`8.18 MB`** |
+| Cold init + decodificação do mascote PNG | **`14.0 ms`** (`14.046 µs`) |
+| Leitura de viewport (45 linhas no meio de 100.000 linhas) | **`54 µs`** (`0.054 ms`) |
+| 1.000 inserções sequenciais no meio de 100.000 linhas | **`176 µs`** (`0.176 µs`/tecla) |
+| Syntax highlighting de 1.000 linhas Rust | **`1.35 ms`** (`1.352 µs`) |
+| RSS do processo após benchmark | **`10.244 KiB`** (~`10.0 MB`) |
+| Modo em repouso | **`event-driven (0% CPU idle)`** |
 
-Reproduza localmente a qualquer momento:
+Reproduza localmente:
 
 ```bash
 cargo build --release -p creatingj-desktop-app
@@ -61,24 +79,35 @@ cargo build --release -p creatingj-desktop-app
 
 ---
 
-## Arquitetura do Workspace
+## Arquitetura do Workspace (14 crates)
 
 ```text
 creatingj-desktop/
 ├── Cargo.toml
+├── CHANGELOG.md
 ├── Jenkinsfile
 ├── assets/
 │   └── creatingj-mascot.png
 └── crates/
-    ├── settings/       # Temas Dark/Light, preferências, validação TLS e save atômico
-    ├── telemetry/      # Rastreador p50/p95 em ring buffer e medição de RSS local
-    ├── ui-shell/       # Shell visual reativo inspirado no Zed (egui + glow)
-    └── desktop-app/    # Binário creatingj-studio (--smoke-check, --bench-baseline, GUI)
+    ├── settings/       # Temas Dark/Light, validação TLS e save atômico
+    ├── telemetry/      # Ring buffer p50/p95 e medição de RSS local
+    ├── text-buffer/    # Rope (ropey), LF/CRLF, save atômico, Undo/Redo, proptest
+    ├── text-editor/    # Cursor, seleção, sticky column, auto-indent, viewport
+    ├── workspace/      # LazyFileTree, safe_resolve, FileStamp, guarda de sensíveis
+    ├── search/         # Busca incremental limitada e quick-find de arquivos
+    ├── syntax/         # Highlight pure Rust multi-linguagem (Dark & Light)
+    ├── lsp-client/     # JSON-RPC 2.0 Content-Length, diagnósticos, hover, completion
+    ├── terminal/       # Execução isolada no workspace, ring buffer e origem explícita
+    ├── git-client/     # Status, branch, diff limitado e stage/unstage seguros
+    ├── ai-client/      # PKCE S256 loopback, OS Keyring, API v1 (ureq/rustls), SSE
+    ├── agent-bridge/   # Política determinística de patches/comandos, SHA-256 + rollback
+    ├── ui-shell/       # Shell reativo modular (egui + glow)
+    └── desktop-app/    # Binário creatingj-studio + suíte release_security
 ```
 
 ---
 
-## Build, execução e testes
+## Build, instalação e uso
 
 Requer **Rust stable** (`cargo`/`rustc`):
 
@@ -86,22 +115,26 @@ Requer **Rust stable** (`cargo`/`rustc`):
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --release -p creatingj-desktop-app
+cargo build --release -p creatingj-desktop-app
 ```
 
-Verificação rápida sem servidor gráfico (CI):
+Para abrir um workspace ou arquivo diretamente:
 
 ```bash
-cargo run --release -p creatingj-desktop-app -- --smoke-check
+creatingj-studio .
+creatingj-studio src/main.rs
+creatingj-studio --smoke-check
+creatingj-studio --bench-baseline
 ```
 
 ---
 
 ## Segurança por padrão
 
-- `unsafe_code = "forbid"` em todo o workspace.
-- **Zero chaves de provedor de IA** no binário, configurações ou logs.
-- **Editor 100% offline:** login PKCE e comunicação com o `creatingj-backend` são opcionais e exigem HTTPS para servidores remotos (HTTP permitido apenas em loopback local).
+- `unsafe_code = "forbid"` em todas as 14 crates do workspace.
+- **Zero chaves de provedor de IA** no binário, configurações ou logs (verificado por `release_security.rs`).
+- **Tokens exclusivamente no cofre do SO** (`keyring` v4) e transporte HTTPS obrigatório para servidores remotos.
+- **Editor 100% offline:** envio de contexto é explícito, bloqueia `.env*`/chaves/certificados e redige segredos; comandos/patches do agente passam por política determinística local com verificação `SHA-256`.
 
 ---
 

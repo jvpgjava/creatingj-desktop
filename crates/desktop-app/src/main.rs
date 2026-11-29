@@ -1,4 +1,5 @@
 use creatingj_settings::StudioSettings;
+use creatingj_syntax::{LanguageId, LexerState, highlight_line};
 use creatingj_telemetry::{BaselineReport, measure_current_process_rss_kib};
 use creatingj_text_buffer::TextBuffer;
 use creatingj_ui_shell::{StudioShellApp, TAGLINE, build_window_icon, decode_mascot_png};
@@ -131,6 +132,16 @@ fn run_bench_baseline() -> ExitCode {
     drop(big_buf);
     drop(huge_raw);
 
+    let syntax_sample = "pub fn processar(texto: &str) -> Result<usize, String> { /* comentário ação */ Ok(texto.len()) }";
+    let syn_start = Instant::now();
+    let mut syn_spans = 0usize;
+    for _ in 0..1_000 {
+        let (spans, _) = highlight_line(LanguageId::Rust, syntax_sample, LexerState::default());
+        syn_spans += spans.len();
+    }
+    let syntax_1k_lines_us = u64::try_from(syn_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    debug_assert!(syn_spans > 1_000);
+
     let rss_kib = measure_current_process_rss_kib();
 
     let report = BaselineReport {
@@ -143,6 +154,7 @@ fn run_bench_baseline() -> ExitCode {
         mascot_decode_us,
         buffer_100k_viewport_us,
         buffer_1k_inserts_us,
+        syntax_1k_lines_us,
         rss_kib,
         frame_budget_target_ms: 16,
         idle_repaint_mode: "event-driven (0% idle CPU)".to_owned(),
