@@ -23,4 +23,6 @@ creatingj-text-editor = { path = "../text-editor" }
 creatingj-workspace = { path = "../workspace" }
 eframe.workspace = true
 image.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
 webbrowser.workspace = true

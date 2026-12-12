@@ -2,18 +2,20 @@ mod agent_panel_view;
 mod ai_panel_view;
 mod editor_view;
 mod git_terminal_view;
+mod palette_view;
 mod sidebar_view;
+mod tasks_view;
 
 use agent_panel_view::{
     AgentAndTasksState, AgentUiAction, RightPanelTab, render_agent_tab, render_remote_tasks_tab,
 };
 use ai_panel_view::{AiPanelState, render_ai_sidebar};
-
 use creatingj_lsp_client::{
-    DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
+    Diagnostic, DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
 };
-use creatingj_search::quick_find_files;
-use creatingj_settings::{Rgb, StudioSettings, ThemeKind};
+use creatingj_settings::{
+    Rgb, StudioSettings, ThemeKind, WorkspaceLayoutMode, default_settings_path,
+};
 use creatingj_syntax::{FrameworkId, LanguageId, detect_workspace_frameworks};
 use creatingj_telemetry::LatencyTracker;
 use creatingj_terminal::TerminalSession;
@@ -21,24 +23,37 @@ use creatingj_text_buffer::Point;
 use creatingj_text_editor::TextEditor;
 use creatingj_workspace::LazyFileTree;
 use editor_view::{
-    OpenTab, handle_editor_events, paint_virtualized_rows, render_breadcrumb_bar,
-    render_conflict_banner,
+    BreadcrumbAction, BufferFindState, OpenTab, SaveOutcome, handle_editor_events,
+    paint_virtualized_rows, render_breadcrumb_bar, render_buffer_find_bar, render_conflict_banner,
+    render_markdown_preview,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, RichText,
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use git_terminal_view::{GitUiAction, GitUiState, render_git_tab, render_terminal_tab};
-use sidebar_view::{SearchState, SidebarAction, render_explorer_tab, render_search_tab};
+use palette_view::{ModalKind, PaletteAction, PaletteState, TabEntry, render_active_modal};
+use sidebar_view::{
+    ExplorerCrudState, SearchState, SidebarAction, render_explorer_tab, render_search_tab,
+};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+use tasks_view::{WorkspaceTask, discover_workspace_tasks};
 
 pub const TAGLINE: &str = "Não existe limite para sua imaginação.";
 const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/creatingj-mascot.png");
 
+enum DialogChoice {
+    Folder(PathBuf),
+    File(PathBuf),
+    SaveAs(PathBuf),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {
     Explorer,
+    Outline,
     Search,
     Git,
 }
@@ -81,14 +96,19 @@ pub fn build_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct StudioShellApp {
     settings: StudioSettings,
     workspace_tree: Option<LazyFileTree>,
     workspace_frameworks: Vec<FrameworkId>,
-    workspace_input: String,
+    workspace_tasks: Vec<WorkspaceTask>,
     file_filter: String,
-    quick_open_visible: bool,
-    quick_open_query: String,
+    explorer_crud: ExplorerCrudState,
+    dialog_rx: Option<Receiver<DialogChoice>>,
+    palette_state: PaletteState,
+    buffer_find: BufferFindState,
+    split_enabled: bool,
+    secondary_tab: Option<usize>,
     search: SearchState,
     ai_state: AiPanelState,
     agent_state: AgentAndTasksState,
@@ -115,10 +135,14 @@ impl StudioShellApp {
             settings,
             workspace_tree: None,
             workspace_frameworks: Vec::new(),
-            workspace_input: String::new(),
+            workspace_tasks: Vec::new(),
             file_filter: String::new(),
-            quick_open_visible: false,
-            quick_open_query: String::new(),
+            explorer_crud: ExplorerCrudState::default(),
+            dialog_rx: None,
+            palette_state: PaletteState::default(),
+            buffer_find: BufferFindState::default(),
+            split_enabled: false,
+            secondary_tab: None,
             search: SearchState::default(),
             ai_state: AiPanelState::default(),
             agent_state: AgentAndTasksState::default(),
@@ -155,11 +179,16 @@ impl StudioShellApp {
     pub fn open_workspace(&mut self, root: PathBuf) {
         self.stop_lsp();
         self.terminal.cancel();
+        self.palette_state.invalidate_file_cache();
         match LazyFileTree::open(root) {
             Ok(tree) => {
-                self.workspace_input = tree.root().display().to_string();
                 self.workspace_frameworks = detect_workspace_frameworks(tree.root());
+                self.workspace_tasks = discover_workspace_tasks(tree.root());
                 self.git_state.refresh(tree.root());
+                self.settings.push_recent_workspace(tree.root());
+                if let Some(cfg_path) = default_settings_path() {
+                    let _ = self.settings.save_atomic(&cfg_path);
+                }
                 let fw_summary = if self.workspace_frameworks.is_empty() {
                     String::new()
                 } else {
@@ -176,6 +205,145 @@ impl StudioShellApp {
             }
             Err(err) => {
                 self.status_notice = Some(format!("Erro ao abrir workspace: {err}"));
+            }
+        }
+    }
+
+    pub fn spawn_folder_picker(&mut self, ctx: egui::Context) {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let start_dir = self
+            .workspace_tree
+            .as_ref()
+            .map(|t| t.root().to_path_buf())
+            .or_else(|| {
+                self.settings
+                    .recent_workspaces
+                    .first()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+            });
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        self.status_notice = Some("Selecione uma pasta no seletor do sistema...".to_owned());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Abrir Pasta — CreatingJ Studio");
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(folder) = dialog.pick_folder() {
+                let _ = tx.send(DialogChoice::Folder(folder));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn spawn_file_picker(&mut self, ctx: egui::Context) {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let start_dir = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf());
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Abrir Arquivo — CreatingJ Studio");
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(file) = dialog.pick_file() {
+                let _ = tx.send(DialogChoice::File(file));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn spawn_save_as_picker(&mut self, ctx: egui::Context) {
+        if self.dialog_rx.is_some() || self.active_tab.is_none() {
+            return;
+        }
+        let start_dir = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf());
+        let suggested = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .map_or_else(|| "novo.txt".to_owned(), |t| t.editor.title());
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Salvar Como — CreatingJ Studio")
+                .set_file_name(suggested);
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(file) = dialog.save_file() {
+                let _ = tx.send(DialogChoice::SaveAs(file));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_dialog_and_drops(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.dialog_rx {
+            match rx.try_recv() {
+                Ok(DialogChoice::Folder(path)) => {
+                    self.dialog_rx = None;
+                    self.open_workspace(path);
+                }
+                Ok(DialogChoice::File(path)) => {
+                    self.dialog_rx = None;
+                    if self.workspace_tree.is_none()
+                        && let Some(parent) = path.parent()
+                    {
+                        self.open_workspace(parent.to_path_buf());
+                    }
+                    self.open_file_at(path, None, None);
+                }
+                Ok(DialogChoice::SaveAs(path)) => {
+                    self.dialog_rx = None;
+                    if let Some(idx) = self.active_tab
+                        && let Some(tab) = self.tabs.get_mut(idx)
+                    {
+                        match tab.save_as_path(&path) {
+                            Ok(()) => {
+                                if let Some(ws) = &mut self.workspace_tree {
+                                    let _ = ws.refresh();
+                                }
+                                self.status_notice =
+                                    Some(format!("Salvo em {}.", path.display()));
+                            }
+                            Err(err) => {
+                                self.status_notice = Some(format!("Erro ao salvar: {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.dialog_rx = None;
+                    self.status_notice = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        for path in dropped {
+            if path.is_dir() {
+                self.open_workspace(path);
+            } else if path.is_file() {
+                if self.workspace_tree.is_none()
+                    && let Some(parent) = path.parent()
+                {
+                    self.open_workspace(parent.to_path_buf());
+                }
+                self.open_file_at(path, None, None);
             }
         }
     }
@@ -211,7 +379,11 @@ impl StudioShellApp {
                     );
                 }
                 self.tabs.push(OpenTab::from_editor(editor));
-                self.active_tab = Some(self.tabs.len() - 1);
+                let new_idx = self.tabs.len() - 1;
+                if self.split_enabled && self.secondary_tab.is_none() && self.active_tab.is_some() {
+                    self.secondary_tab = self.active_tab;
+                }
+                self.active_tab = Some(new_idx);
                 self.status_notice = None;
             }
             Err(err) => {
@@ -278,13 +450,126 @@ impl StudioShellApp {
     }
 
     pub fn open_new_scratch_editor(&mut self) {
-        let sample = "// CreatingJ Studio — Editor Rope Virtualizado + Syntax Highlighting\n// Não existe limite para sua imaginação.\n\n#[derive(Debug)]\nstruct Projeto {\n    nome: String,\n    ativo: bool,\n}\n\nfn main() {\n    let studio = Projeto {\n        nome: \"CreatingJ\".to_owned(),\n        ativo: true,\n    };\n    println!(\"{studio:?}\");\n}\n";
+        let sample = "// CreatingJ Studio — Editor Rope Virtualizado + Cache Zero-CPU\n// Não existe limite para sua imaginação.\n\n#[derive(Debug)]\nstruct Projeto {\n    nome: String,\n    ativo: bool,\n}\n\nfn main() {\n    let studio = Projeto {\n        nome: \"CreatingJ\".to_owned(),\n        ativo: true,\n    };\n    println!(\"{studio:?}\");\n}\n";
         self.tabs.push(OpenTab::from_editor_with_language(
             TextEditor::from_text(sample, None),
             LanguageId::Rust,
         ));
-        self.active_tab = Some(self.tabs.len() - 1);
+        let idx = self.tabs.len() - 1;
+        if self.split_enabled && self.secondary_tab.is_none() && self.active_tab.is_some() {
+            self.secondary_tab = self.active_tab;
+        }
+        self.active_tab = Some(idx);
         self.status_notice = Some("Novo buffer Rust aberto.".to_owned());
+    }
+
+    fn run_workspace_task(&mut self, command: &str, ctx: egui::Context) {
+        let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) else {
+            self.status_notice = Some("Abra um workspace antes de executar uma tarefa.".to_owned());
+            return;
+        };
+        self.settings.show_bottom_panel = true;
+        self.bottom_tab = BottomTab::Terminal;
+        match self.terminal.run_command(
+            &root,
+            &root,
+            command,
+            creatingj_terminal::TerminalOrigin::UserManual,
+            move || ctx.request_repaint(),
+        ) {
+            Ok(()) => self.status_notice = Some(format!("Executando tarefa: {command}")),
+            Err(err) => self.status_notice = Some(format!("Erro ao executar tarefa: {err}")),
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        if let Some(path) = default_settings_path() {
+            match self.settings.save_atomic(&path) {
+                Ok(()) => {
+                    self.status_notice =
+                        Some("Configurações salvas em studio-settings.json.".to_owned());
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Erro ao salvar configurações: {err}"));
+                }
+            }
+        }
+    }
+
+    fn apply_layout_mode(&mut self, mode: WorkspaceLayoutMode) {
+        self.settings.layout_mode = mode;
+        match mode {
+            WorkspaceLayoutMode::Editor => {
+                self.settings.show_sidebar = true;
+                self.settings.show_ai_panel = false;
+                self.settings.show_bottom_panel = false;
+                self.status_notice = Some("Layout: Modo Editor (foco em código).".to_owned());
+            }
+            WorkspaceLayoutMode::Agent => {
+                self.settings.show_sidebar = true;
+                self.settings.show_ai_panel = true;
+                self.settings.show_bottom_panel = true;
+                self.right_tab = RightPanelTab::Agent;
+                self.status_notice = Some("Layout: Modo Agente (IA + Terminal).".to_owned());
+            }
+        }
+    }
+
+    fn toggle_split_view(&mut self) {
+        if self.split_enabled {
+            self.split_enabled = false;
+            self.secondary_tab = None;
+            self.status_notice = Some("Split view desativado.".to_owned());
+            return;
+        }
+        if self.tabs.len() < 2 {
+            self.status_notice =
+                Some("Abra pelo menos 2 arquivos para usar o Split View (Ctrl+\\).".to_owned());
+            return;
+        }
+        let active = self.active_tab.unwrap_or(0);
+        let other = (0..self.tabs.len()).find(|&i| i != active);
+        self.secondary_tab = other;
+        self.split_enabled = true;
+        self.status_notice = Some("Split view ativado lado a lado.".to_owned());
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+            self.secondary_tab = None;
+            self.split_enabled = false;
+            return;
+        }
+        if let Some(a) = self.active_tab {
+            self.active_tab = Some(a.min(self.tabs.len() - 1));
+        }
+        if let Some(s) = self.secondary_tab {
+            if self.tabs.len() < 2 {
+                self.secondary_tab = None;
+                self.split_enabled = false;
+            } else if s == idx || s >= self.tabs.len() {
+                let active = self.active_tab.unwrap_or(0);
+                self.secondary_tab = (0..self.tabs.len()).find(|&i| i != active);
+            } else if s > idx {
+                self.secondary_tab = Some(s - 1);
+            }
+        }
+    }
+
+    fn jump_active_to_line(&mut self, line: usize) {
+        if let Some(idx) = self.active_tab
+            && let Some(tab) = self.tabs.get_mut(idx)
+        {
+            let clamped = line.min(tab.editor.len_lines().saturating_sub(1));
+            tab.editor
+                .set_cursor_point(Point { line: clamped, col: 0 }, false);
+            self.status_notice = Some(format!("Cursor movido para linha {}.", clamped + 1));
+        }
     }
 
     fn ensure_theme(&mut self, ctx: &egui::Context) {
@@ -292,27 +577,28 @@ impl StudioShellApp {
             return;
         }
         let palette = self.settings.theme.palette();
-        let mut visuals = match self.settings.theme {
-            ThemeKind::Dark => egui::Visuals::dark(),
-            ThemeKind::Light => egui::Visuals::light(),
+        let mut visuals = if self.settings.theme.is_dark() {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
         };
 
         visuals.panel_fill = to_color(palette.bg_panel);
         visuals.window_fill = to_color(palette.bg_app);
         visuals.extreme_bg_color = to_color(palette.bg_editor);
         visuals.faint_bg_color = to_color(palette.bg_elevated);
-        visuals.window_corner_radius = CornerRadius::same(8);
+        visuals.window_corner_radius = CornerRadius::same(10);
         visuals.widgets.noninteractive.bg_fill = to_color(palette.bg_panel);
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, to_color(palette.border));
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, to_color(palette.text_primary));
         visuals.widgets.inactive.bg_fill = to_color(palette.bg_elevated);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, to_color(palette.border));
+        visuals.widgets.inactive.bg_stroke = Stroke::new(0.5, to_color(palette.border));
         visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
         visuals.widgets.hovered.bg_fill = to_color(palette.bg_elevated);
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, to_color(palette.accent));
         visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
         visuals.widgets.active.corner_radius = CornerRadius::same(5);
-        visuals.selection.bg_fill = to_color(palette.accent).linear_multiply(0.24);
+        visuals.selection.bg_fill = to_color(palette.accent).linear_multiply(0.22);
         visuals.selection.stroke = Stroke::new(1.0, to_color(palette.accent));
 
         ctx.set_visuals(visuals);
@@ -331,152 +617,296 @@ impl StudioShellApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let mut toggle_quick_open = false;
-        let mut new_file = false;
-        let mut toggle_sidebar = false;
-        let mut toggle_bottom = false;
-        let mut toggle_ai = false;
+        let mut open_modal: Option<ModalKind> = None;
+        let mut close_overlays = false;
+        let mut action: Option<PaletteAction> = None;
 
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
-            if cmd && i.key_pressed(egui::Key::P) {
-                toggle_quick_open = true;
+            let shift = i.modifiers.shift;
+            if i.key_pressed(egui::Key::Escape) {
+                close_overlays = true;
+            }
+            if cmd && shift && i.key_pressed(egui::Key::P) {
+                open_modal = Some(ModalKind::CommandPalette);
+            } else if cmd && i.key_pressed(egui::Key::P) {
+                open_modal = Some(ModalKind::QuickOpen);
+            }
+            if cmd && shift && i.key_pressed(egui::Key::O) {
+                open_modal = Some(ModalKind::SymbolOutline);
+            } else if cmd && i.key_pressed(egui::Key::O) {
+                action = Some(PaletteAction::PickFolder);
+            }
+            if cmd && shift && i.key_pressed(egui::Key::B) {
+                open_modal = Some(ModalKind::TasksRunner);
+            } else if cmd && i.key_pressed(egui::Key::B) {
+                action = Some(PaletteAction::ToggleSidebar);
+            }
+            if cmd && i.key_pressed(egui::Key::E) {
+                open_modal = Some(ModalKind::TabSwitcher);
+            }
+            if cmd && i.key_pressed(egui::Key::G) {
+                open_modal = Some(ModalKind::GoToLine);
+            }
+            if cmd && i.key_pressed(egui::Key::Comma) {
+                open_modal = Some(ModalKind::Settings);
+            }
+            if cmd && i.key_pressed(egui::Key::H) {
+                action = Some(PaletteAction::ToggleReplaceBar);
+            } else if cmd && i.key_pressed(egui::Key::F) {
+                action = Some(PaletteAction::ToggleFindBar);
+            }
+            if cmd && shift && i.key_pressed(egui::Key::V) {
+                action = Some(PaletteAction::ToggleMarkdownPreview);
+            }
+            if cmd && i.key_pressed(egui::Key::Backslash) {
+                action = Some(PaletteAction::ToggleSplitView);
             }
             if cmd && i.key_pressed(egui::Key::N) {
-                new_file = true;
+                action = Some(PaletteAction::NewFile);
             }
-            if cmd && i.key_pressed(egui::Key::B) {
-                toggle_sidebar = true;
+            if cmd && i.key_pressed(egui::Key::W) {
+                action = Some(PaletteAction::CloseActiveTab);
+            }
+            if cmd && i.key_pressed(egui::Key::Tab) {
+                action = Some(PaletteAction::NextTab);
             }
             if cmd && i.key_pressed(egui::Key::J) {
-                toggle_bottom = true;
+                action = Some(PaletteAction::ToggleBottomPanel);
             }
             if cmd && i.key_pressed(egui::Key::L) {
-                toggle_ai = true;
+                action = Some(PaletteAction::ToggleAiPanel);
             }
-            if self.quick_open_visible && i.key_pressed(egui::Key::Escape) {
-                toggle_quick_open = true;
+            if cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                action = Some(PaletteAction::ZoomIn);
+            }
+            if cmd && i.key_pressed(egui::Key::Minus) {
+                action = Some(PaletteAction::ZoomOut);
             }
         });
 
-        if toggle_quick_open {
-            self.quick_open_visible = !self.quick_open_visible;
-            if self.quick_open_visible {
-                self.quick_open_query.clear();
+        if close_overlays {
+            if self.palette_state.kind != ModalKind::None {
+                self.palette_state.close();
+            } else if self.buffer_find.open {
+                self.buffer_find.close_bar();
             }
         }
-        if new_file {
-            self.open_new_scratch_editor();
+        if let Some(kind) = open_modal {
+            if self.palette_state.kind == kind {
+                self.palette_state.close();
+            } else {
+                self.palette_state.open(kind, &self.settings);
+            }
         }
-        if toggle_sidebar {
-            self.settings.show_sidebar = !self.settings.show_sidebar;
-        }
-        if toggle_bottom {
-            self.settings.show_bottom_panel = !self.settings.show_bottom_panel;
-        }
-        if toggle_ai {
-            self.settings.show_ai_panel = !self.settings.show_ai_panel;
+        if let Some(act) = action {
+            self.dispatch_palette_action(act, ctx);
         }
     }
 
-    fn render_quick_open_modal(&mut self, ctx: &egui::Context) {
-        if !self.quick_open_visible {
-            return;
-        }
-        let palette = self.settings.theme.palette();
-        let mut chosen: Option<PathBuf> = None;
-        let mut close_now = false;
-
-        egui::Window::new("Ir para Arquivo (Ctrl+P)")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
-            .default_width(520.0)
-            .max_width(560.0)
-            .frame(
-                Frame::new()
-                    .fill(to_color(palette.bg_panel))
-                    .stroke(Stroke::new(1.0, to_color(palette.accent)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.quick_open_query)
-                            .desired_width(440.0)
-                            .hint_text("Digite parte do nome do arquivo..."),
-                    );
-                    resp.request_focus();
-                    if ui.small_button("Esc").clicked() {
-                        close_now = true;
-                    }
-                });
-                ui.add_space(6.0);
-
-                if let Some(tree) = &self.workspace_tree {
-                    let matches = quick_find_files(tree.root(), &self.quick_open_query, 18);
-                    if matches.is_empty() {
-                        ui.label(
-                            RichText::new("Nenhum arquivo encontrado para o filtro.")
-                                .small()
-                                .color(to_color(palette.text_muted)),
-                        );
-                    } else {
-                        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter_pressed {
-                            chosen = Some(matches[0].clone());
-                        }
-                        egui::ScrollArea::vertical()
-                            .max_height(280.0)
-                            .show(ui, |ui| {
-                                for path in matches {
-                                    let rel = path
-                                        .strip_prefix(tree.root())
-                                        .unwrap_or(&path)
-                                        .display()
-                                        .to_string();
-                                    let lang = LanguageId::from_path(Some(&path));
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(lang.short_badge())
-                                                .monospace()
-                                                .small()
-                                                .color(to_color(lang.badge_color())),
-                                        );
-                                        if ui
-                                            .selectable_label(
-                                                false,
-                                                RichText::new(rel)
-                                                    .small()
-                                                    .color(to_color(palette.text_primary)),
-                                            )
-                                            .clicked()
-                                        {
-                                            chosen = Some(path);
-                                        }
-                                    });
-                                }
-                            });
-                    }
-                } else {
-                    ui.label(
-                        RichText::new("Abra um workspace no Explorer para usar Quick Open.")
-                            .small()
-                            .color(to_color(palette.text_muted)),
-                    );
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_palette_action(&mut self, action: PaletteAction, ctx: &egui::Context) {
+        match action {
+            PaletteAction::PickFolder => self.spawn_folder_picker(ctx.clone()),
+            PaletteAction::PickFile => self.spawn_file_picker(ctx.clone()),
+            PaletteAction::SaveAs => self.spawn_save_as_picker(ctx.clone()),
+            PaletteAction::OpenFile { path, line } => self.open_file_at(path, line, None),
+            PaletteAction::JumpToLine(line) => self.jump_active_to_line(line),
+            PaletteAction::SelectTab(idx) => {
+                if idx < self.tabs.len() {
+                    self.active_tab = Some(idx);
                 }
-            });
-
-        if let Some(path) = chosen {
-            self.open_file_at(path, None, None);
-            self.quick_open_visible = false;
-        } else if close_now {
-            self.quick_open_visible = false;
+            }
+            PaletteAction::SetActiveLanguage(lang) => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    tab.set_language(lang);
+                    self.status_notice =
+                        Some(format!("Linguagem alterada para {}.", lang.display_name()));
+                }
+            }
+            PaletteAction::RunTask(cmd) => self.run_workspace_task(&cmd, ctx.clone()),
+            PaletteAction::NewFile => self.open_new_scratch_editor(),
+            PaletteAction::SaveActive => {
+                let mut need_save_as = false;
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    match tab.try_save_checked(false) {
+                        Ok(SaveOutcome::Saved) => {
+                            self.status_notice = Some("Arquivo salvo com segurança.".to_owned());
+                        }
+                        Ok(SaveOutcome::ExternalConflict) => {
+                            self.status_notice =
+                                Some("Conflito externo detectado no arquivo.".to_owned());
+                        }
+                        Ok(SaveOutcome::NoPath) => need_save_as = true,
+                        Err(err) => {
+                            self.status_notice = Some(format!("Erro ao salvar: {err}"));
+                        }
+                    }
+                }
+                if need_save_as {
+                    self.spawn_save_as_picker(ctx.clone());
+                }
+            }
+            PaletteAction::CloseActiveTab => {
+                if let Some(idx) = self.active_tab {
+                    self.close_tab(idx);
+                }
+            }
+            PaletteAction::NextTab => {
+                if let Some(idx) = self.active_tab
+                    && !self.tabs.is_empty()
+                {
+                    self.active_tab = Some((idx + 1) % self.tabs.len());
+                }
+            }
+            PaletteAction::ToggleFindBar => {
+                if self.buffer_find.open && !self.buffer_find.show_replace {
+                    self.buffer_find.close_bar();
+                } else {
+                    let seed = self
+                        .active_tab
+                        .and_then(|i| self.tabs.get(i))
+                        .map(|t| t.editor.selected_text());
+                    self.buffer_find.open_bar(seed, false);
+                }
+            }
+            PaletteAction::ToggleReplaceBar => {
+                let seed = self
+                    .active_tab
+                    .and_then(|i| self.tabs.get(i))
+                    .map(|t| t.editor.selected_text());
+                self.buffer_find.open_bar(seed, true);
+            }
+            PaletteAction::ToggleSplitView => self.toggle_split_view(),
+            PaletteAction::ToggleMarkdownPreview => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    tab.markdown_preview = !tab.markdown_preview;
+                }
+            }
+            PaletteAction::ToggleLineEnding => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    let next = tab.editor.toggle_line_ending();
+                    self.status_notice =
+                        Some(format!("Quebra de linha alterada para {}.", next.as_label()));
+                }
+            }
+            PaletteAction::ToggleComment => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    let prefix = tab.language.line_comment_prefix();
+                    tab.editor.toggle_line_comment(prefix);
+                }
+            }
+            PaletteAction::DuplicateLine => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    tab.editor.duplicate_current_line();
+                }
+            }
+            PaletteAction::DeleteLine => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    tab.editor.delete_current_line();
+                }
+            }
+            PaletteAction::ToggleBookmark => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    let added = tab.toggle_bookmark_at_cursor();
+                    self.status_notice = Some(if added {
+                        "Marcador adicionado na linha.".to_owned()
+                    } else {
+                        "Marcador removido.".to_owned()
+                    });
+                }
+            }
+            PaletteAction::NextBookmark => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                    && let Some(line) = tab.jump_next_bookmark()
+                {
+                    self.status_notice = Some(format!("Marcador: linha {}.", line + 1));
+                }
+            }
+            PaletteAction::ToggleSidebar => {
+                self.settings.show_sidebar = !self.settings.show_sidebar;
+            }
+            PaletteAction::ToggleBottomPanel => {
+                self.settings.show_bottom_panel = !self.settings.show_bottom_panel;
+            }
+            PaletteAction::ToggleAiPanel => {
+                self.settings.show_ai_panel = !self.settings.show_ai_panel;
+            }
+            PaletteAction::CycleTheme => {
+                self.settings.theme = self.settings.theme.toggled();
+                self.status_notice =
+                    Some(format!("Tema: {}", self.settings.theme.display_name()));
+            }
+            PaletteAction::SetLayoutMode(mode) => self.apply_layout_mode(mode),
+            PaletteAction::ZoomIn => {
+                self.settings.editor.font_size = (self.settings.editor.font_size + 1.0).min(22.0);
+            }
+            PaletteAction::ZoomOut => {
+                self.settings.editor.font_size = (self.settings.editor.font_size - 1.0).max(10.0);
+            }
+            PaletteAction::ToggleLsp => {
+                if self.lsp_client.is_some() {
+                    self.stop_lsp();
+                    self.status_notice = Some("Servidor LSP encerrado.".to_owned());
+                } else {
+                    self.start_lsp_for_active();
+                }
+            }
+            PaletteAction::OpenLanguagePicker => {
+                self.palette_state
+                    .open(ModalKind::LanguagePicker, &self.settings);
+            }
+            PaletteAction::OpenTasksRunner => {
+                self.palette_state
+                    .open(ModalKind::TasksRunner, &self.settings);
+            }
+            PaletteAction::OpenTabSwitcher => {
+                self.palette_state
+                    .open(ModalKind::TabSwitcher, &self.settings);
+            }
+            PaletteAction::OpenSettings => {
+                self.palette_state.open(ModalKind::Settings, &self.settings);
+            }
+            PaletteAction::SaveSettings => self.persist_settings(),
+            PaletteAction::FocusSidebarExplorer => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Explorer;
+            }
+            PaletteAction::FocusSidebarSearch => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Search;
+            }
+            PaletteAction::FocusSidebarGit => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Git;
+            }
+            PaletteAction::FocusSidebarOutline => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Outline;
+            }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
         let workspace_label = self
@@ -484,7 +914,9 @@ impl StudioShellApp {
             .as_ref()
             .and_then(|t| t.root().file_name())
             .and_then(|n| n.to_str())
-            .map_or_else(|| "Nenhum workspace".to_owned(), ToOwned::to_owned);
+            .map_or_else(|| "Abrir Pasta...".to_owned(), ToOwned::to_owned);
+        let branch_label = self.git_state.summary.as_ref().map(|s| s.branch.clone());
+        let ctx = ui.ctx().clone();
 
         egui::Panel::top("creatingj_top_bar")
             .exact_size(34.0)
@@ -493,10 +925,11 @@ impl StudioShellApp {
                 Frame::new()
                     .fill(to_color(palette.bg_app))
                     .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(8, 3)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     if let Some(tex) = &self.mascot_texture {
                         ui.image((tex.id(), Vec2::splat(18.0)));
                     }
@@ -506,18 +939,40 @@ impl StudioShellApp {
                             .color(to_color(palette.text_primary)),
                     );
                     ui.label(RichText::new("›").color(to_color(palette.text_muted)));
-                    ui.label(
-                        RichText::new(workspace_label)
-                            .strong()
-                            .color(to_color(palette.accent)),
-                    );
+                    if ui
+                        .small_button(
+                            RichText::new(workspace_label)
+                                .strong()
+                                .small()
+                                .color(to_color(palette.accent)),
+                        )
+                        .on_hover_text("Abrir ou trocar pasta do projeto (Ctrl+O)")
+                        .clicked()
+                    {
+                        self.spawn_folder_picker(ctx.clone());
+                    }
 
-                    for fw in self.workspace_frameworks.iter().take(3) {
+                    if let Some(branch) = branch_label
+                        && ui
+                            .small_button(
+                                RichText::new(branch)
+                                    .monospace()
+                                    .small()
+                                    .color(to_color(palette.accent_secondary)),
+                            )
+                            .on_hover_text("Branch Git atual")
+                            .clicked()
+                    {
+                        self.settings.show_sidebar = true;
+                        self.sidebar_tab = SidebarTab::Git;
+                    }
+
+                    if let Some(fw) = self.workspace_frameworks.first() {
                         Frame::new()
                             .fill(to_color(palette.bg_elevated))
                             .stroke(Stroke::new(0.5, to_color(palette.border)))
                             .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 1))
+                            .inner_margin(Margin::symmetric(5, 1))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(fw.display_name())
@@ -527,20 +982,51 @@ impl StudioShellApp {
                             });
                     }
 
-                    ui.add_space(6.0);
-                    if ui.small_button("Ctrl+P Abrir").clicked() {
-                        self.quick_open_visible = !self.quick_open_visible;
+                    if ui
+                        .small_button("Ctrl+P")
+                        .on_hover_text("Quick Open (Ctrl+P)")
+                        .clicked()
+                    {
+                        self.palette_state.open(ModalKind::QuickOpen, &self.settings);
                     }
-                    if ui.small_button("+ Novo").clicked() {
+                    if ui
+                        .small_button("Tasks")
+                        .on_hover_text("Executar Tarefas do Projeto (Ctrl+Shift+B)")
+                        .clicked()
+                    {
+                        self.palette_state
+                            .open(ModalKind::TasksRunner, &self.settings);
+                    }
+                    if ui
+                        .small_button("Cmd")
+                        .on_hover_text("Paleta de Comandos (Ctrl+Shift+P)")
+                        .clicked()
+                    {
+                        self.palette_state
+                            .open(ModalKind::CommandPalette, &self.settings);
+                    }
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("Novo buffer (Ctrl+N)")
+                        .clicked()
+                    {
                         self.open_new_scratch_editor();
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let theme_label = match self.settings.theme {
-                            ThemeKind::Dark => "Dark",
-                            ThemeKind::Light => "Light",
-                        };
-                        if ui.small_button(theme_label).clicked() {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui
+                            .small_button("Config")
+                            .on_hover_text("Configurações (Ctrl+,)")
+                            .clicked()
+                        {
+                            self.palette_state.open(ModalKind::Settings, &self.settings);
+                        }
+                        if ui
+                            .small_button(self.settings.theme.short_label())
+                            .on_hover_text("Alternar tema CreatingJ")
+                            .clicked()
+                        {
                             self.settings.theme = self.settings.theme.toggled();
                         }
                         if ui
@@ -550,25 +1036,72 @@ impl StudioShellApp {
                             self.settings.show_ai_panel = !self.settings.show_ai_panel;
                         }
                         if ui
-                            .selectable_label(self.settings.show_bottom_panel, "Terminal")
+                            .selectable_label(self.settings.show_bottom_panel, "Term")
+                            .on_hover_text("Terminal / Problemas (Ctrl+J)")
                             .clicked()
                         {
                             self.settings.show_bottom_panel = !self.settings.show_bottom_panel;
                         }
                         if ui
-                            .selectable_label(self.settings.show_sidebar, "Explorer")
+                            .selectable_label(self.settings.show_sidebar, "Arq")
+                            .on_hover_text("Arquivos / Explorer (Ctrl+B)")
                             .clicked()
                         {
                             self.settings.show_sidebar = !self.settings.show_sidebar;
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(
+                                self.settings.layout_mode == WorkspaceLayoutMode::Agent,
+                                "Agente",
+                            )
+                            .clicked()
+                        {
+                            self.apply_layout_mode(WorkspaceLayoutMode::Agent);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.settings.layout_mode == WorkspaceLayoutMode::Editor,
+                                "Editor",
+                            )
+                            .clicked()
+                        {
+                            self.apply_layout_mode(WorkspaceLayoutMode::Editor);
                         }
                     });
                 });
             });
     }
 
-    fn render_status_bar(&self, ui: &mut egui::Ui) {
+    #[allow(clippy::too_many_lines)]
+    fn render_status_bar(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
-        let active = self.active_tab.and_then(|i| self.tabs.get(i));
+        let active_meta = self.active_tab.and_then(|i| self.tabs.get(i)).map(|tab| {
+            let ed = &tab.editor;
+            (
+                ed.is_dirty(),
+                ed.cursor_point(),
+                tab.language,
+                tab.framework,
+                ed.len_lines(),
+                ed.line_ending().as_label(),
+            )
+        });
+        let (err_count, warn_count) = self.lsp_client.as_ref().map_or((0, 0), |client| {
+            let diags = client.all_diagnostics();
+            let errs = diags
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Error)
+                .count();
+            let warns = diags
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Warning)
+                .count();
+            (errs, warns)
+        });
+        let mut open_problems = false;
+        let mut click_action: Option<PaletteAction> = None;
+        let mut open_go_to_line = false;
 
         egui::Panel::bottom("creatingj_status_bar")
             .exact_size(24.0)
@@ -581,11 +1114,38 @@ impl StudioShellApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new("Offline-ready")
-                            .small()
-                            .color(to_color(palette.success)),
-                    );
+                    let (conn_label, conn_color) = if let Some(user) = &self.ai_state.user {
+                        (
+                            format!("● CreatingJ: {}", user.display_name),
+                            to_color(palette.success),
+                        )
+                    } else {
+                        ("● Offline-ready".to_owned(), to_color(palette.accent))
+                    };
+                    ui.label(RichText::new(conn_label).small().color(conn_color));
+
+                    if self.lsp_client.is_some() {
+                        ui.separator();
+                        let diag_color = if err_count > 0 {
+                            to_color(palette.danger)
+                        } else if warn_count > 0 {
+                            to_color(palette.warning)
+                        } else {
+                            to_color(palette.text_muted)
+                        };
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!("{err_count} err · {warn_count} warn"))
+                                    .small()
+                                    .color(diag_color),
+                            )
+                            .clicked()
+                        {
+                            open_problems = true;
+                        }
+                    }
+
                     if let Some(notice) = &self.status_notice {
                         ui.separator();
                         ui.label(
@@ -596,34 +1156,97 @@ impl StudioShellApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let right_text = if let Some(tab) = active {
-                            let ed = &tab.editor;
-                            let pt = ed.cursor_point();
-                            let dirty_flag = if ed.is_dirty() { "Modificado | " } else { "" };
-                            format!(
-                                "{}Ln {}, Col {} | {} | {} linhas | {} | UTF-8 | Frame: {:.2} ms",
-                                dirty_flag,
-                                pt.line + 1,
-                                pt.col + 1,
-                                tab.language.display_name(),
-                                ed.len_lines(),
-                                ed.line_ending().as_label(),
-                                self.frame_tracker.last_ms()
-                            )
-                        } else {
-                            format!(
-                                "Frame: {:.2} ms | UTF-8 | Reativo (0% CPU idle)",
-                                self.frame_tracker.last_ms()
-                            )
-                        };
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
-                            RichText::new(right_text)
+                            RichText::new(format!("{:.2} ms", self.frame_tracker.last_ms()))
                                 .small()
+                                .monospace()
                                 .color(to_color(palette.text_muted)),
                         );
+                        ui.label(
+                            RichText::new("UTF-8")
+                                .small()
+                                .monospace()
+                                .color(to_color(palette.text_muted)),
+                        );
+
+                        if let Some((dirty, pt, lang, fw, lines, eol)) = active_meta {
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(eol)
+                                        .small()
+                                        .monospace()
+                                        .color(to_color(palette.text_muted)),
+                                )
+                                .on_hover_text("Alternar LF / CRLF")
+                                .clicked()
+                            {
+                                click_action = Some(PaletteAction::ToggleLineEnding);
+                            }
+                            let lang_text = fw.map_or_else(
+                                || lang.display_name().to_owned(),
+                                |f| format!("{} ({})", lang.display_name(), f.display_name()),
+                            );
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(lang_text)
+                                        .small()
+                                        .color(to_color(lang.badge_color())),
+                                )
+                                .on_hover_text("Selecionar linguagem")
+                                .clicked()
+                            {
+                                click_action = Some(PaletteAction::OpenLanguagePicker);
+                            }
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!(
+                                        "Ln {}, Col {} ({lines}L)",
+                                        pt.line + 1,
+                                        pt.col + 1
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(to_color(palette.text_muted)),
+                                )
+                                .on_hover_text("Ir para linha (Ctrl+G)")
+                                .clicked()
+                            {
+                                open_go_to_line = true;
+                            }
+                            if dirty {
+                                ui.label(
+                                    RichText::new("● Modificado")
+                                        .small()
+                                        .color(to_color(palette.accent)),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("0% CPU idle")
+                                    .small()
+                                    .monospace()
+                                    .color(to_color(palette.text_muted)),
+                            );
+                        }
                     });
                 });
             });
+
+        if open_problems {
+            self.settings.show_bottom_panel = true;
+            self.bottom_tab = BottomTab::Problems;
+        }
+        if open_go_to_line {
+            self.palette_state.open(ModalKind::GoToLine, &self.settings);
+        }
+        if let Some(act) = click_action {
+            let ctx = ui.ctx().clone();
+            self.dispatch_palette_action(act, &ctx);
+        }
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -632,10 +1255,11 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         let mut pending_action: Option<SidebarAction> = None;
+        let mut jump_line: Option<usize> = None;
 
         egui::Panel::left("creatingj_sidebar")
-            .default_size(250.0)
-            .min_size(190.0)
+            .default_size(258.0)
+            .min_size(198.0)
             .max_size(440.0)
             .frame(
                 Frame::new()
@@ -646,6 +1270,7 @@ impl StudioShellApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Explorer, "Arquivos");
+                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Outline, "Outline");
                     ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Search, "Busca");
                     ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Git, "Git");
                 });
@@ -655,11 +1280,15 @@ impl StudioShellApp {
                     SidebarTab::Explorer => {
                         pending_action = render_explorer_tab(
                             ui,
-                            &mut self.workspace_input,
                             &mut self.file_filter,
+                            &mut self.explorer_crud,
                             &mut self.workspace_tree,
+                            &self.settings.recent_workspaces,
                             palette,
                         );
+                    }
+                    SidebarTab::Outline => {
+                        jump_line = self.render_outline_sidebar(ui, palette);
                     }
                     SidebarTab::Search => {
                         pending_action = render_search_tab(
@@ -689,13 +1318,79 @@ impl StudioShellApp {
                 }
             });
 
+        if let Some(line) = jump_line {
+            self.jump_active_to_line(line);
+        }
         if let Some(action) = pending_action {
             match action {
+                SidebarAction::PickFolder => self.spawn_folder_picker(ui.ctx().clone()),
+                SidebarAction::PickFile => self.spawn_file_picker(ui.ctx().clone()),
                 SidebarAction::OpenWorkspace(path) => self.open_workspace(path),
                 SidebarAction::OpenFile { path, line, col } => self.open_file_at(path, line, col),
                 SidebarAction::Notice(msg) => self.status_notice = Some(msg),
             }
         }
+    }
+
+    fn render_outline_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: creatingj_settings::ThemePalette,
+    ) -> Option<usize> {
+        let Some(idx) = self.active_tab else {
+            ui.label(
+                RichText::new("Abra um arquivo para ver funções, tipos e seções.")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+            return None;
+        };
+        let tab = self.tabs.get_mut(idx)?;
+        let symbols = tab.outline_symbols().to_vec();
+        if symbols.is_empty() {
+            ui.label(
+                RichText::new("Nenhum símbolo estrutural detectado neste arquivo.")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+            return None;
+        }
+        let mut clicked_line = None;
+        egui::ScrollArea::vertical()
+            .id_salt("creatingj_outline_scroll")
+            .show(ui, |ui| {
+                for sym in symbols {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(sym.kind.badge())
+                                .monospace()
+                                .small()
+                                .strong()
+                                .color(to_color(sym.kind.color())),
+                        );
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(&sym.name)
+                                    .small()
+                                    .color(to_color(palette.text_primary)),
+                            )
+                            .clicked()
+                        {
+                            clicked_line = Some(sym.line);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("L{}", sym.line + 1))
+                                    .monospace()
+                                    .small()
+                                    .color(to_color(palette.text_muted)),
+                            );
+                        });
+                    });
+                }
+            });
+        clicked_line
     }
 
     fn render_ai_panel(&mut self, ui: &mut egui::Ui) {
@@ -708,7 +1403,7 @@ impl StudioShellApp {
         let mut agent_action: Option<AgentUiAction> = None;
 
         egui::Panel::right("creatingj_ai_panel")
-            .default_size(330.0)
+            .default_size(336.0)
             .min_size(250.0)
             .max_size(560.0)
             .frame(
@@ -778,7 +1473,7 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         egui::Panel::bottom("creatingj_bottom_panel")
-            .default_size(170.0)
+            .default_size(175.0)
             .min_size(100.0)
             .resizable(true)
             .frame(
@@ -909,11 +1604,27 @@ impl StudioShellApp {
         }
     }
 
+    fn diagnostics_for_tab(&self, tab_idx: usize) -> Vec<Diagnostic> {
+        let Some(client) = &self.lsp_client else {
+            return Vec::new();
+        };
+        let Some(path) = self.tabs.get(tab_idx).and_then(|t| t.editor.file_path()) else {
+            return Vec::new();
+        };
+        client
+            .all_diagnostics()
+            .into_iter()
+            .filter(|d| file_uri_to_path(&d.uri).as_deref() == Some(path))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_center_workspace(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
         let workspace_root = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf());
         let lsp_active = self.lsp_label.clone();
-        let mut toggle_lsp = false;
+        let mut crumb_action: Option<BreadcrumbAction> = None;
+        let mut request_save_as = false;
 
         egui::CentralPanel::default()
             .frame(
@@ -924,106 +1635,345 @@ impl StudioShellApp {
             .show(ui, |ui| {
                 if self.tabs.is_empty() {
                     self.render_welcome_screen(ui);
+                    return;
+                }
+                self.render_editor_tabs(ui);
+                let Some(primary_idx) = self.active_tab else {
+                    return;
+                };
+                let md_preview = self
+                    .tabs
+                    .get(primary_idx)
+                    .is_some_and(|t| t.language == LanguageId::Markdown && t.markdown_preview);
+
+                if md_preview {
+                    let half = (ui.available_width() * 0.5 - 3.0).max(200.0);
+                    let full_h = ui.available_height();
+                    let md_text = self.tabs[primary_idx].editor.buffer().to_lf_string();
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                            ui.vertical(|ui| {
+                                let (act, save_as) = self.render_single_pane(
+                                    ui,
+                                    0,
+                                    primary_idx,
+                                    true,
+                                    workspace_root.as_deref(),
+                                    lsp_active.as_deref(),
+                                );
+                                if let Some(a) = act {
+                                    crumb_action = Some(a);
+                                }
+                                request_save_as |= save_as;
+                            });
+                        });
+                        ui.separator();
+                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                            render_markdown_preview(ui, &md_text, palette);
+                        });
+                    });
+                } else if self.split_enabled
+                    && let Some(sec_idx) = self.secondary_tab
+                    && sec_idx != primary_idx
+                    && sec_idx < self.tabs.len()
+                {
+                    let half = (ui.available_width() * 0.5 - 3.0).max(200.0);
+                    let full_h = ui.available_height();
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                            ui.vertical(|ui| {
+                                let (act, save_as) = self.render_single_pane(
+                                    ui,
+                                    0,
+                                    primary_idx,
+                                    true,
+                                    workspace_root.as_deref(),
+                                    lsp_active.as_deref(),
+                                );
+                                if let Some(a) = act {
+                                    crumb_action = Some(a);
+                                }
+                                request_save_as |= save_as;
+                            });
+                        });
+                        ui.separator();
+                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                            ui.vertical(|ui| {
+                                let _ = self.render_single_pane(
+                                    ui,
+                                    1,
+                                    sec_idx,
+                                    false,
+                                    workspace_root.as_deref(),
+                                    lsp_active.as_deref(),
+                                );
+                            });
+                        });
+                    });
                 } else {
-                    self.render_editor_tabs(ui);
-                    if let Some(idx) = self.active_tab
-                        && let Some(tab) = self.tabs.get_mut(idx)
-                    {
-                        if render_breadcrumb_bar(
-                            ui,
-                            tab,
-                            workspace_root.as_deref(),
-                            lsp_active.as_deref(),
-                            palette,
-                        ) {
-                            toggle_lsp = true;
-                        }
-                        if let Some(msg) = render_conflict_banner(ui, tab, palette) {
-                            self.status_notice = Some(msg);
-                        }
-                        if let Some(msg) = handle_editor_events(ui, tab, &self.settings.editor) {
-                            self.status_notice = Some(msg);
-                        }
-                        paint_virtualized_rows(
-                            ui,
-                            idx,
-                            &mut tab.editor,
-                            tab.language,
-                            self.settings.theme,
-                            &self.settings.editor,
-                            palette,
-                        );
-                    }
+                    let (act, save_as) = self.render_single_pane(
+                        ui,
+                        0,
+                        primary_idx,
+                        true,
+                        workspace_root.as_deref(),
+                        lsp_active.as_deref(),
+                    );
+                    crumb_action = act;
+                    request_save_as = save_as;
                 }
             });
 
-        if toggle_lsp {
-            if self.lsp_client.is_some() {
-                self.stop_lsp();
-                self.status_notice = Some("Servidor LSP encerrado.".to_owned());
-            } else {
-                self.start_lsp_for_active();
+        let ctx = ui.ctx().clone();
+        if request_save_as {
+            self.spawn_save_as_picker(ctx.clone());
+        }
+        if let Some(act) = crumb_action {
+            match act {
+                BreadcrumbAction::ToggleLsp => {
+                    self.dispatch_palette_action(PaletteAction::ToggleLsp, &ctx);
+                }
+                BreadcrumbAction::OpenSymbols => {
+                    self.palette_state
+                        .open(ModalKind::SymbolOutline, &self.settings);
+                }
+                BreadcrumbAction::ToggleFind => {
+                    self.dispatch_palette_action(PaletteAction::ToggleFindBar, &ctx);
+                }
+                BreadcrumbAction::ToggleSplit => self.toggle_split_view(),
+                BreadcrumbAction::ToggleMarkdownPreview => {
+                    self.dispatch_palette_action(PaletteAction::ToggleMarkdownPreview, &ctx);
+                }
+                BreadcrumbAction::OpenLanguagePicker => {
+                    self.palette_state
+                        .open(ModalKind::LanguagePicker, &self.settings);
+                }
             }
         }
     }
 
+    fn render_single_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        pane_id: u8,
+        tab_idx: usize,
+        is_primary: bool,
+        workspace_root: Option<&std::path::Path>,
+        lsp_active: Option<&str>,
+    ) -> (Option<BreadcrumbAction>, bool) {
+        let palette = self.settings.theme.palette();
+        let file_diags = self.diagnostics_for_tab(tab_idx);
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return (None, false);
+        };
+
+        let crumb_action = render_breadcrumb_bar(
+            ui,
+            tab,
+            workspace_root,
+            lsp_active,
+            self.split_enabled,
+            palette,
+        );
+        if is_primary
+            && let Some(msg) =
+                render_buffer_find_bar(ui, &mut self.buffer_find, &mut tab.editor, palette)
+        {
+            self.status_notice = Some(msg);
+        }
+        if let Some(msg) = render_conflict_banner(ui, tab, palette) {
+            self.status_notice = Some(msg);
+        }
+        let mut request_save_as = false;
+        if is_primary && self.palette_state.kind == ModalKind::None {
+            let (msg, save_as) = handle_editor_events(ui, tab, &self.settings.editor);
+            if let Some(m) = msg {
+                self.status_notice = Some(m);
+            }
+            request_save_as = save_as;
+        }
+
+        let (find_matches, active_find) = if is_primary && self.buffer_find.open {
+            (
+                self.buffer_find.matches_slice(),
+                Some(self.buffer_find.active_match),
+            )
+        } else {
+            (&[][..], None)
+        };
+        paint_virtualized_rows(
+            ui,
+            pane_id,
+            tab_idx,
+            tab,
+            find_matches,
+            active_find,
+            &file_diags,
+            self.settings.theme,
+            &self.settings.editor,
+            palette,
+        );
+        (crumb_action, request_save_as)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_welcome_screen(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
-        ui.vertical_centered(|ui| {
-            ui.add_space(36.0);
-            if let Some(tex) = &self.mascot_texture {
-                ui.image((tex.id(), Vec2::splat(96.0)));
-                ui.add_space(10.0);
-            }
-            ui.label(
-                RichText::new("CreatingJ Studio")
-                    .font(FontId::proportional(22.0))
-                    .strong()
-                    .color(to_color(palette.text_primary)),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(TAGLINE)
-                    .font(FontId::proportional(13.0))
-                    .color(to_color(palette.text_muted)),
-            );
-            ui.add_space(18.0);
+        let ctx = ui.ctx().clone();
+        let mut open_recent: Option<PathBuf> = None;
 
-            ui.horizontal(|ui| {
-                ui.add_space(ui.available_width() * 0.5 - 140.0);
-                if ui.button("Novo Arquivo (Ctrl+N)").clicked() {
-                    self.open_new_scratch_editor();
-                }
-                if ui.button("Abrir Arquivo (Ctrl+P)").clicked() {
-                    self.quick_open_visible = true;
-                }
-            });
-            ui.add_space(16.0);
-
-            Frame::new()
-                .fill(to_color(palette.bg_panel))
-                .stroke(Stroke::new(1.0, to_color(palette.border)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_max_width(480.0);
+        egui::ScrollArea::vertical()
+            .id_salt("creatingj_welcome_scroll")
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    if let Some(tex) = &self.mascot_texture {
+                        ui.image((tex.id(), Vec2::splat(80.0)));
+                        ui.add_space(8.0);
+                    }
                     ui.label(
-                        RichText::new("Arquitetura inspirada no Zed · 55+ linguagens e frameworks · 0% CPU idle")
+                        RichText::new("CreatingJ Studio")
+                            .font(FontId::proportional(22.0))
                             .strong()
-                            .small()
+                            .color(to_color(palette.text_primary)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(TAGLINE)
+                            .font(FontId::proportional(13.0))
                             .color(to_color(palette.accent)),
                     );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Ctrl+P   Ir para arquivo (Quick Open)\nCtrl+N   Novo buffer no editor\nCtrl+S   Salvar com proteção contra conflito externo\nCtrl+B   Alternar Explorer   ·   Ctrl+J   Terminal   ·   Ctrl+L   Chat IA",
-                        )
-                        .monospace()
-                        .small()
-                        .color(to_color(palette.text_muted)),
-                    );
+                    ui.add_space(16.0);
+
+                    Frame::new()
+                        .fill(to_color(palette.bg_panel))
+                        .stroke(Stroke::new(1.0, to_color(palette.border)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(480.0);
+                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(
+                                            RichText::new("Abrir Pasta... (Ctrl+O)")
+                                                .strong()
+                                                .color(to_color(palette.accent)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.spawn_folder_picker(ctx.clone());
+                                    }
+                                    if ui.button("Abrir Arquivo...").clicked() {
+                                        self.spawn_file_picker(ctx.clone());
+                                    }
+                                    if ui.button("Novo Buffer (Ctrl+N)").clicked() {
+                                        self.open_new_scratch_editor();
+                                    }
+                                    if ui.button("Comandos").clicked() {
+                                        self.palette_state
+                                            .open(ModalKind::CommandPalette, &self.settings);
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Dica: arraste qualquer pasta ou arquivo do Explorer para esta janela.",
+                                    )
+                                    .small()
+                                    .color(to_color(palette.text_muted)),
+                                );
+
+                                if !self.settings.recent_workspaces.is_empty() {
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("PROJETOS RECENTES")
+                                            .small()
+                                            .strong()
+                                            .color(to_color(palette.accent_secondary)),
+                                    );
+                                    ui.add_space(4.0);
+                                    for recent in &self.settings.recent_workspaces {
+                                        let pb = PathBuf::from(recent);
+                                        let name = pb
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(recent.as_str())
+                                            .to_owned();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    RichText::new(name)
+                                                        .strong()
+                                                        .small()
+                                                        .color(to_color(palette.text_primary)),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_recent = Some(pb);
+                                            }
+                                            ui.label(
+                                                RichText::new(recent)
+                                                    .small()
+                                                    .monospace()
+                                                    .color(to_color(palette.text_muted)),
+                                            );
+                                        });
+                                    }
+                                }
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "ATALHOS · 57 linguagens · 32 frameworks · Tasks · 0% CPU idle",
+                                    )
+                                    .small()
+                                    .strong()
+                                    .color(to_color(palette.accent_secondary)),
+                                );
+                                ui.add_space(6.0);
+                                egui::Grid::new("creatingj_welcome_shortcuts")
+                                    .num_columns(2)
+                                    .spacing([18.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (key, desc) in [
+                                            ("Ctrl+O", "Abrir pasta do projeto (seletor nativo)"),
+                                            ("Ctrl+P / Ctrl+E", "Quick Open (:linha) / Abas abertas"),
+                                            ("Ctrl+Shift+P", "Paleta de Comandos completa"),
+                                            ("Ctrl+Shift+B", "Executar Tasks (Cargo, Maven, npm, Make)"),
+                                            ("Ctrl+Shift+O", "Outline de símbolos do arquivo"),
+                                            ("Ctrl+F / Ctrl+H", "Buscar / Buscar e Substituir"),
+                                            ("Ctrl+/  ·  Alt+↑↓", "Comentar linha  ·  Mover linha"),
+                                            ("Ctrl+D  ·  Ctrl+\\", "Selecionar palavra  ·  Split View"),
+                                            ("Ctrl+Shift+V / ,", "Preview Markdown / Configurações"),
+                                        ] {
+                                            ui.label(
+                                                RichText::new(key)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(to_color(palette.accent)),
+                                            );
+                                            ui.label(
+                                                RichText::new(desc)
+                                                    .small()
+                                                    .color(to_color(palette.text_muted)),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        });
                 });
-        });
+            });
+
+        if let Some(path) = open_recent {
+            self.open_workspace(path);
+        }
     }
 
     fn render_editor_tabs(&mut self, ui: &mut egui::Ui) {
@@ -1042,6 +1992,8 @@ impl StudioShellApp {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for (idx, tab) in self.tabs.iter().enumerate() {
                                 let is_active = self.active_tab == Some(idx);
+                                let is_secondary =
+                                    self.split_enabled && self.secondary_tab == Some(idx);
                                 let bg = if is_active {
                                     to_color(palette.bg_editor)
                                 } else {
@@ -1049,6 +2001,8 @@ impl StudioShellApp {
                                 };
                                 let border = if is_active {
                                     Stroke::new(1.0, to_color(palette.accent))
+                                } else if is_secondary {
+                                    Stroke::new(1.0, to_color(palette.accent_secondary))
                                 } else {
                                     Stroke::new(0.5, to_color(palette.border))
                                 };
@@ -1077,14 +2031,14 @@ impl StudioShellApp {
                                             } else {
                                                 to_color(palette.text_muted)
                                             };
-                                            if ui
-                                                .selectable_label(
-                                                    false,
-                                                    RichText::new(title).small().color(text_color),
-                                                )
-                                                .clicked()
-                                            {
+                                            let resp = ui.selectable_label(
+                                                false,
+                                                RichText::new(title).small().color(text_color),
+                                            );
+                                            if resp.clicked() {
                                                 self.active_tab = Some(idx);
+                                            } else if resp.middle_clicked() {
+                                                to_close = Some(idx);
                                             }
                                             if ui
                                                 .small_button(
@@ -1104,12 +2058,7 @@ impl StudioShellApp {
             });
 
         if let Some(idx) = to_close {
-            self.tabs.remove(idx);
-            self.active_tab = if self.tabs.is_empty() {
-                None
-            } else {
-                Some(idx.min(self.tabs.len() - 1))
-            };
+            self.close_tab(idx);
         }
     }
 }
@@ -1120,6 +2069,7 @@ impl eframe::App for StudioShellApp {
         let ctx = ui.ctx().clone();
         self.ensure_theme(&ctx);
         self.ensure_mascot_texture(&ctx);
+        self.poll_dialog_and_drops(&ctx);
         self.handle_global_shortcuts(&ctx);
         self.search.poll_results();
         self.ai_state.poll_events();
@@ -1131,7 +2081,44 @@ impl eframe::App for StudioShellApp {
         self.render_ai_panel(ui);
         self.render_bottom_panel(ui);
         self.render_center_workspace(ui);
-        self.render_quick_open_modal(&ctx);
+
+        let palette = self.settings.theme.palette();
+        let workspace_root = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf());
+        let symbols = if self.palette_state.kind == ModalKind::SymbolOutline {
+            self.active_tab
+                .and_then(|i| self.tabs.get_mut(i))
+                .map_or_default(|t| t.outline_symbols().to_vec())
+        } else {
+            Vec::new()
+        };
+        let tab_entries: Vec<TabEntry> = if self.palette_state.kind == ModalKind::TabSwitcher {
+            self.tabs
+                .iter()
+                .enumerate()
+                .map(|(index, t)| TabEntry {
+                    index,
+                    title: t.editor.title(),
+                    badge: t.language.short_badge(),
+                    badge_color: t.language.badge_color(),
+                    dirty: t.editor.is_dirty(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(act) = render_active_modal(
+            &ctx,
+            &mut self.palette_state,
+            &mut self.settings,
+            workspace_root.as_deref(),
+            &symbols,
+            &self.workspace_tasks,
+            &tab_entries,
+            palette,
+        ) {
+            self.dispatch_palette_action(act, &ctx);
+        }
 
         self.frame_tracker.record(start.elapsed());
     }

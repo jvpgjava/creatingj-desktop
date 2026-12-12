@@ -395,7 +395,7 @@ pub fn render_agent_tab(
 ) -> Option<AgentUiAction> {
     let Some(sess) = session else {
         ui.label(
-            RichText::new("Entre via PKCE na aba Chat IA para executar o Agente.")
+            RichText::new("Entre na aba Chat IA (Email/Senha ou PKCE) para executar o Agente.")
                 .small()
                 .color(to_color(palette.text_muted)),
         );

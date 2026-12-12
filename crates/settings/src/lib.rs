@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -18,7 +19,16 @@ pub enum SettingsError {
 pub enum ThemeKind {
     #[default]
     Dark,
+    Midnight,
     Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceLayoutMode {
+    #[default]
+    Editor,
+    Agent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,37 +44,74 @@ pub struct ThemePalette {
     pub text_primary: Rgb,
     pub text_muted: Rgb,
     pub accent: Rgb,
+    pub accent_secondary: Rgb,
     pub success: Rgb,
     pub warning: Rgb,
     pub danger: Rgb,
 }
 
 impl ThemeKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Dark => "CreatingJ Obsidian",
+            Self::Midnight => "CreatingJ Midnight",
+            Self::Light => "CreatingJ Daylight",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Dark => "Obsidian",
+            Self::Midnight => "Midnight",
+            Self::Light => "Daylight",
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        !matches!(self, Self::Light)
+    }
+
     pub fn palette(self) -> ThemePalette {
         match self {
             Self::Dark => ThemePalette {
-                bg_app: Rgb(25, 27, 32),
-                bg_panel: Rgb(30, 33, 39),
-                bg_editor: Rgb(35, 39, 46),
-                bg_elevated: Rgb(42, 47, 58),
-                border: Rgb(48, 54, 67),
-                text_primary: Rgb(220, 224, 232),
-                text_muted: Rgb(134, 144, 162),
-                accent: Rgb(97, 175, 239),
-                success: Rgb(152, 195, 121),
-                warning: Rgb(229, 192, 123),
-                danger: Rgb(224, 108, 117),
+                bg_app: Rgb(20, 23, 29),
+                bg_panel: Rgb(25, 29, 38),
+                bg_editor: Rgb(29, 34, 44),
+                bg_elevated: Rgb(37, 43, 56),
+                border: Rgb(47, 55, 71),
+                text_primary: Rgb(230, 234, 242),
+                text_muted: Rgb(138, 149, 170),
+                accent: Rgb(240, 180, 76),
+                accent_secondary: Rgb(86, 182, 240),
+                success: Rgb(118, 208, 146),
+                warning: Rgb(242, 188, 92),
+                danger: Rgb(232, 114, 124),
+            },
+            Self::Midnight => ThemePalette {
+                bg_app: Rgb(13, 17, 25),
+                bg_panel: Rgb(18, 23, 35),
+                bg_editor: Rgb(22, 29, 43),
+                bg_elevated: Rgb(30, 39, 57),
+                border: Rgb(42, 54, 77),
+                text_primary: Rgb(226, 233, 246),
+                text_muted: Rgb(130, 146, 173),
+                accent: Rgb(110, 231, 183),
+                accent_secondary: Rgb(103, 183, 255),
+                success: Rgb(110, 231, 183),
+                warning: Rgb(251, 191, 36),
+                danger: Rgb(248, 113, 113),
             },
             Self::Light => ThemePalette {
-                bg_app: Rgb(241, 243, 246),
-                bg_panel: Rgb(246, 248, 250),
+                bg_app: Rgb(243, 241, 236),
+                bg_panel: Rgb(249, 248, 244),
                 bg_editor: Rgb(255, 255, 255),
-                bg_elevated: Rgb(232, 236, 242),
-                border: Rgb(220, 225, 233),
+                bg_elevated: Rgb(235, 232, 224),
+                border: Rgb(216, 212, 202),
                 text_primary: Rgb(24, 29, 38),
-                text_muted: Rgb(96, 108, 128),
-                accent: Rgb(37, 99, 235),
-                success: Rgb(22, 163, 74),
+                text_muted: Rgb(98, 108, 124),
+                accent: Rgb(217, 119, 6),
+                accent_secondary: Rgb(37, 99, 235),
+                success: Rgb(21, 128, 61),
                 warning: Rgb(180, 83, 9),
                 danger: Rgb(220, 38, 38),
             },
@@ -74,10 +121,16 @@ impl ThemeKind {
     #[must_use]
     pub fn toggled(self) -> Self {
         match self {
-            Self::Dark => Self::Light,
+            Self::Dark => Self::Midnight,
+            Self::Midnight => Self::Light,
             Self::Light => Self::Dark,
         }
     }
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn default_wrap_guide() -> Option<usize> {
+    Some(100)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +140,8 @@ pub struct EditorSettings {
     pub insert_spaces: bool,
     pub show_line_numbers: bool,
     pub low_power_reactive: bool,
+    #[serde(default = "default_wrap_guide")]
+    pub wrap_guide_column: Option<usize>,
 }
 
 impl Default for EditorSettings {
@@ -97,6 +152,7 @@ impl Default for EditorSettings {
             insert_spaces: true,
             show_line_numbers: true,
             low_power_reactive: true,
+            wrap_guide_column: default_wrap_guide(),
         }
     }
 }
@@ -126,6 +182,10 @@ pub struct StudioSettings {
     pub show_sidebar: bool,
     pub show_ai_panel: bool,
     pub show_bottom_panel: bool,
+    #[serde(default)]
+    pub layout_mode: WorkspaceLayoutMode,
+    #[serde(default)]
+    pub recent_workspaces: Vec<String>,
 }
 
 impl StudioSettings {
@@ -137,7 +197,16 @@ impl StudioSettings {
             show_sidebar: true,
             show_ai_panel: true,
             show_bottom_panel: false,
+            layout_mode: WorkspaceLayoutMode::Editor,
+            recent_workspaces: Vec::new(),
         }
+    }
+
+    pub fn push_recent_workspace(&mut self, path: &Path) {
+        let s = path.display().to_string();
+        self.recent_workspaces.retain(|p| p != &s);
+        self.recent_workspaces.insert(0, s);
+        self.recent_workspaces.truncate(8);
     }
 
     pub fn validate(&self) -> Result<(), SettingsError> {
@@ -167,6 +236,15 @@ impl StudioSettings {
         parsed.validate()?;
         Ok(parsed)
     }
+}
+
+pub fn default_settings_path() -> Option<PathBuf> {
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".creatingj")
+            .join("studio-settings.json"),
+    )
 }
 
 pub fn validate_transport_url(raw: &str) -> Result<String, SettingsError> {
@@ -210,7 +288,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("creatingj-settings-{}", std::process::id()));
         let file = dir.join("studio.json");
         let mut settings = StudioSettings::default_workspace_layout();
-        settings.theme = ThemeKind::Light;
+        settings.theme = ThemeKind::Midnight;
         settings.save_atomic(&file).expect("save should succeed");
 
         let raw = fs::read_to_string(&file).expect("read should succeed");

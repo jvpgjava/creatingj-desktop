@@ -1,0 +1,1121 @@
+use crate::tasks_view::WorkspaceTask;
+use crate::to_color;
+use creatingj_search::quick_find_files;
+use creatingj_settings::{StudioSettings, ThemeKind, ThemePalette, WorkspaceLayoutMode};
+use creatingj_syntax::{LanguageId, OutlineSymbol};
+use eframe::egui::{self, Align, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalKind {
+    #[default]
+    None,
+    QuickOpen,
+    CommandPalette,
+    SymbolOutline,
+    GoToLine,
+    LanguagePicker,
+    TasksRunner,
+    TabSwitcher,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    PickFolder,
+    PickFile,
+    SaveAs,
+    OpenFile { path: PathBuf, line: Option<usize> },
+    JumpToLine(usize),
+    SelectTab(usize),
+    SetActiveLanguage(LanguageId),
+    RunTask(String),
+    NewFile,
+    SaveActive,
+    CloseActiveTab,
+    NextTab,
+    ToggleFindBar,
+    ToggleReplaceBar,
+    ToggleSplitView,
+    ToggleMarkdownPreview,
+    ToggleLineEnding,
+    ToggleComment,
+    DuplicateLine,
+    DeleteLine,
+    ToggleBookmark,
+    NextBookmark,
+    ToggleSidebar,
+    ToggleBottomPanel,
+    ToggleAiPanel,
+    CycleTheme,
+    SetLayoutMode(WorkspaceLayoutMode),
+    ZoomIn,
+    ZoomOut,
+    ToggleLsp,
+    OpenLanguagePicker,
+    OpenTasksRunner,
+    OpenTabSwitcher,
+    OpenSettings,
+    SaveSettings,
+    FocusSidebarExplorer,
+    FocusSidebarSearch,
+    FocusSidebarGit,
+    FocusSidebarOutline,
+}
+
+#[derive(Default)]
+pub struct PaletteState {
+    pub kind: ModalKind,
+    pub query: String,
+    pub selected_idx: usize,
+    cached_root: Option<PathBuf>,
+    cached_query: Option<String>,
+    cached_files: Vec<PathBuf>,
+    pub settings_api_input: String,
+    pub settings_web_input: String,
+    pub settings_error: Option<String>,
+}
+
+struct PaletteCommand {
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    action: fn() -> PaletteAction,
+}
+
+const COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        id: "file:open-folder",
+        label: "Arquivo: Abrir Pasta (Workspace)...",
+        shortcut: "Ctrl+O",
+        action: || PaletteAction::PickFolder,
+    },
+    PaletteCommand {
+        id: "file:open-file",
+        label: "Arquivo: Abrir Arquivo do Computador...",
+        shortcut: "",
+        action: || PaletteAction::PickFile,
+    },
+    PaletteCommand {
+        id: "file:new",
+        label: "Arquivo: Novo Buffer",
+        shortcut: "Ctrl+N",
+        action: || PaletteAction::NewFile,
+    },
+    PaletteCommand {
+        id: "file:save",
+        label: "Arquivo: Salvar Atual",
+        shortcut: "Ctrl+S",
+        action: || PaletteAction::SaveActive,
+    },
+    PaletteCommand {
+        id: "file:save-as",
+        label: "Arquivo: Salvar Como...",
+        shortcut: "Ctrl+Shift+S",
+        action: || PaletteAction::SaveAs,
+    },
+    PaletteCommand {
+        id: "tasks:run",
+        label: "Tasks: Executar Tarefa do Projeto (Cargo / Maven / npm / Make)",
+        shortcut: "Ctrl+Shift+B",
+        action: || PaletteAction::OpenTasksRunner,
+    },
+    PaletteCommand {
+        id: "tabs:switcher",
+        label: "Abas: Trocar Aba Aberta",
+        shortcut: "Ctrl+E",
+        action: || PaletteAction::OpenTabSwitcher,
+    },
+    PaletteCommand {
+        id: "file:close",
+        label: "Aba: Fechar Atual",
+        shortcut: "Ctrl+W",
+        action: || PaletteAction::CloseActiveTab,
+    },
+    PaletteCommand {
+        id: "file:next-tab",
+        label: "Aba: Próxima Aba",
+        shortcut: "Ctrl+Tab",
+        action: || PaletteAction::NextTab,
+    },
+    PaletteCommand {
+        id: "editor:find",
+        label: "Editor: Buscar no Arquivo",
+        shortcut: "Ctrl+F",
+        action: || PaletteAction::ToggleFindBar,
+    },
+    PaletteCommand {
+        id: "editor:replace",
+        label: "Editor: Buscar e Substituir no Arquivo",
+        shortcut: "Ctrl+H",
+        action: || PaletteAction::ToggleReplaceBar,
+    },
+    PaletteCommand {
+        id: "editor:comment",
+        label: "Editor: Comentar / Descomentar Linha",
+        shortcut: "Ctrl+/",
+        action: || PaletteAction::ToggleComment,
+    },
+    PaletteCommand {
+        id: "editor:duplicate",
+        label: "Editor: Duplicar Linha Atual",
+        shortcut: "Ctrl+Shift+D",
+        action: || PaletteAction::DuplicateLine,
+    },
+    PaletteCommand {
+        id: "editor:delete-line",
+        label: "Editor: Excluir Linha Atual",
+        shortcut: "Ctrl+Shift+K",
+        action: || PaletteAction::DeleteLine,
+    },
+    PaletteCommand {
+        id: "editor:bookmark",
+        label: "Editor: Alternar Marcador na Linha",
+        shortcut: "Ctrl+F2",
+        action: || PaletteAction::ToggleBookmark,
+    },
+    PaletteCommand {
+        id: "editor:next-bookmark",
+        label: "Editor: Próximo Marcador",
+        shortcut: "F2",
+        action: || PaletteAction::NextBookmark,
+    },
+    PaletteCommand {
+        id: "editor:language",
+        label: "Linguagem: Trocar Modo de Sintaxe (57 linguagens)",
+        shortcut: "",
+        action: || PaletteAction::OpenLanguagePicker,
+    },
+    PaletteCommand {
+        id: "editor:line-ending",
+        label: "Editor: Alternar Quebra de Linha (LF / CRLF)",
+        shortcut: "",
+        action: || PaletteAction::ToggleLineEnding,
+    },
+    PaletteCommand {
+        id: "editor:markdown-preview",
+        label: "Markdown: Alternar Preview Lado a Lado",
+        shortcut: "Ctrl+Shift+V",
+        action: || PaletteAction::ToggleMarkdownPreview,
+    },
+    PaletteCommand {
+        id: "editor:split",
+        label: "Editor: Alternar Visão Dividida (Split)",
+        shortcut: "Ctrl+\\",
+        action: || PaletteAction::ToggleSplitView,
+    },
+    PaletteCommand {
+        id: "editor:zoom-in",
+        label: "Editor: Aumentar Fonte",
+        shortcut: "Ctrl+=",
+        action: || PaletteAction::ZoomIn,
+    },
+    PaletteCommand {
+        id: "editor:zoom-out",
+        label: "Editor: Diminuir Fonte",
+        shortcut: "Ctrl+-",
+        action: || PaletteAction::ZoomOut,
+    },
+    PaletteCommand {
+        id: "layout:editor",
+        label: "Layout: Modo Editor (Foco em Código)",
+        shortcut: "",
+        action: || PaletteAction::SetLayoutMode(WorkspaceLayoutMode::Editor),
+    },
+    PaletteCommand {
+        id: "layout:agent",
+        label: "Layout: Modo Agente (IA + Terminal)",
+        shortcut: "",
+        action: || PaletteAction::SetLayoutMode(WorkspaceLayoutMode::Agent),
+    },
+    PaletteCommand {
+        id: "theme:cycle",
+        label: "Tema: Alternar (Obsidian / Midnight / Daylight)",
+        shortcut: "",
+        action: || PaletteAction::CycleTheme,
+    },
+    PaletteCommand {
+        id: "lsp:toggle",
+        label: "LSP: Iniciar / Parar Servidor de Linguagem",
+        shortcut: "",
+        action: || PaletteAction::ToggleLsp,
+    },
+    PaletteCommand {
+        id: "dock:explorer",
+        label: "Painel: Focar Explorer de Arquivos",
+        shortcut: "Ctrl+B",
+        action: || PaletteAction::FocusSidebarExplorer,
+    },
+    PaletteCommand {
+        id: "dock:search",
+        label: "Painel: Busca Global no Workspace",
+        shortcut: "",
+        action: || PaletteAction::FocusSidebarSearch,
+    },
+    PaletteCommand {
+        id: "dock:git",
+        label: "Painel: Controle de Versão Git",
+        shortcut: "",
+        action: || PaletteAction::FocusSidebarGit,
+    },
+    PaletteCommand {
+        id: "dock:outline",
+        label: "Painel: Outline de Símbolos",
+        shortcut: "",
+        action: || PaletteAction::FocusSidebarOutline,
+    },
+    PaletteCommand {
+        id: "dock:terminal",
+        label: "Painel: Alternar Terminal / Problemas",
+        shortcut: "Ctrl+J",
+        action: || PaletteAction::ToggleBottomPanel,
+    },
+    PaletteCommand {
+        id: "dock:ai",
+        label: "Painel: Alternar Assistente IA / Agente",
+        shortcut: "Ctrl+L",
+        action: || PaletteAction::ToggleAiPanel,
+    },
+    PaletteCommand {
+        id: "dock:sidebar",
+        label: "Painel: Alternar Barra Lateral Esquerda",
+        shortcut: "Ctrl+B",
+        action: || PaletteAction::ToggleSidebar,
+    },
+    PaletteCommand {
+        id: "studio:settings",
+        label: "CreatingJ: Abrir Configurações",
+        shortcut: "Ctrl+,",
+        action: || PaletteAction::OpenSettings,
+    },
+];
+
+pub struct TabEntry {
+    pub index: usize,
+    pub title: String,
+    pub badge: &'static str,
+    pub badge_color: creatingj_settings::Rgb,
+    pub dirty: bool,
+}
+
+impl PaletteState {
+    pub fn open(&mut self, kind: ModalKind, settings: &StudioSettings) {
+        self.kind = kind;
+        self.query.clear();
+        self.selected_idx = 0;
+        self.settings_error = None;
+        if kind == ModalKind::Settings {
+            self.settings_api_input
+                .clone_from(&settings.platform.api_base_url);
+            self.settings_web_input
+                .clone_from(&settings.platform.web_app_url);
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.kind = ModalKind::None;
+        self.query.clear();
+        self.selected_idx = 0;
+        self.settings_error = None;
+    }
+
+    pub fn invalidate_file_cache(&mut self) {
+        self.cached_root = None;
+        self.cached_query = None;
+        self.cached_files.clear();
+    }
+
+    fn quick_open_matches(&mut self, root: &Path) -> &[PathBuf] {
+        let same_root = self.cached_root.as_deref() == Some(root);
+        let same_query = self.cached_query.as_deref() == Some(self.query.as_str());
+        if !same_root || !same_query {
+            let file_query = self.query.split(':').next().unwrap_or("").trim();
+            self.cached_files = quick_find_files(root, file_query, 24);
+            self.cached_root = Some(root.to_path_buf());
+            self.cached_query = Some(self.query.clone());
+            self.selected_idx = 0;
+        }
+        &self.cached_files
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_active_modal(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    settings: &mut StudioSettings,
+    workspace_root: Option<&Path>,
+    symbols: &[OutlineSymbol],
+    tasks: &[WorkspaceTask],
+    open_tabs: &[TabEntry],
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    match state.kind {
+        ModalKind::None => None,
+        ModalKind::QuickOpen => render_quick_open(ctx, state, workspace_root, palette),
+        ModalKind::CommandPalette => render_command_palette(ctx, state, palette),
+        ModalKind::SymbolOutline => render_symbol_picker(ctx, state, symbols, palette),
+        ModalKind::GoToLine => render_go_to_line(ctx, state, palette),
+        ModalKind::LanguagePicker => render_language_picker(ctx, state, palette),
+        ModalKind::TasksRunner => render_tasks_picker(ctx, state, tasks, palette),
+        ModalKind::TabSwitcher => render_tab_switcher(ctx, state, open_tabs, palette),
+        ModalKind::Settings => render_settings_modal(ctx, state, settings, palette),
+    }
+}
+
+fn modal_frame(palette: ThemePalette) -> Frame {
+    Frame::new()
+        .fill(to_color(palette.bg_panel))
+        .stroke(Stroke::new(1.0, to_color(palette.accent)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+}
+
+fn handle_list_nav(ui: &egui::Ui, selected: &mut usize, count: usize) -> bool {
+    if count == 0 {
+        *selected = 0;
+        return false;
+    }
+    if *selected >= count {
+        *selected = count - 1;
+    }
+    if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+        *selected = (*selected + 1) % count;
+    }
+    if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+        *selected = if *selected == 0 {
+            count - 1
+        } else {
+            *selected - 1
+        };
+    }
+    ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_quick_open(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    workspace_root: Option<&Path>,
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Ir para Arquivo (Ctrl+P)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(540.0)
+        .max_width(580.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(470.0)
+                        .hint_text("Digite o nome do arquivo ou :linha (ex.: main.rs:42)..."),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            if let Some(line_str) = state.query.trim().strip_prefix(':') {
+                if let Ok(line_num) = line_str.trim().parse::<usize>()
+                    && line_num > 0
+                {
+                    ui.label(
+                        RichText::new(format!("Enter para pular para a linha {line_num}"))
+                            .small()
+                            .color(to_color(palette.accent)),
+                    );
+                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        action = Some(PaletteAction::JumpToLine(line_num.saturating_sub(1)));
+                        close_now = true;
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Digite o número da linha após ':' (ex.: :120)")
+                            .small()
+                            .color(to_color(palette.text_muted)),
+                    );
+                }
+                return;
+            }
+
+            let target_line = state
+                .query
+                .split_once(':')
+                .and_then(|(_, l)| l.trim().parse::<usize>().ok())
+                .map(|n| n.saturating_sub(1));
+
+            let Some(root) = workspace_root else {
+                ui.label(
+                    RichText::new("Abra um workspace (Ctrl+O) para usar Quick Open.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            };
+
+            let matches = state.quick_open_matches(root).to_vec();
+            let enter = handle_list_nav(ui, &mut state.selected_idx, matches.len());
+            if matches.is_empty() {
+                ui.label(
+                    RichText::new("Nenhum arquivo encontrado para o filtro.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            }
+            if enter {
+                action = Some(PaletteAction::OpenFile {
+                    path: matches[state.selected_idx].clone(),
+                    line: target_line,
+                });
+                close_now = true;
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for (idx, path) in matches.iter().enumerate() {
+                        let rel = path.strip_prefix(root).unwrap_or(path).display().to_string();
+                        let lang = LanguageId::from_path(Some(path));
+                        let is_sel = idx == state.selected_idx;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.short_badge())
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(to_color(lang.badge_color())),
+                            );
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(rel)
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PaletteAction::OpenFile {
+                                    path: path.clone(),
+                                    line: target_line,
+                                });
+                                close_now = true;
+                            }
+                        });
+                    }
+                });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_command_palette(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Paleta de Comandos (Ctrl+Shift+P)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(540.0)
+        .max_width(580.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(470.0)
+                        .hint_text("Digite uma ação (ex.: task, linguagem, tema, split, markdown)..."),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            let q = state.query.trim().to_ascii_lowercase();
+            let filtered: Vec<&PaletteCommand> = COMMANDS
+                .iter()
+                .filter(|c| {
+                    q.is_empty()
+                        || c.label.to_ascii_lowercase().contains(&q)
+                        || c.id.contains(&q)
+                })
+                .collect();
+
+            let enter = handle_list_nav(ui, &mut state.selected_idx, filtered.len());
+            if enter && !filtered.is_empty() {
+                action = Some((filtered[state.selected_idx].action)());
+                close_now = true;
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for (idx, cmd) in filtered.iter().enumerate() {
+                        let is_sel = idx == state.selected_idx;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(cmd.label)
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                )
+                                .clicked()
+                            {
+                                action = Some((cmd.action)());
+                                close_now = true;
+                            }
+                            if !cmd.shortcut.is_empty() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(cmd.shortcut)
+                                            .monospace()
+                                            .small()
+                                            .color(to_color(palette.text_muted)),
+                                    );
+                                });
+                            }
+                        });
+                    }
+                });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_language_picker(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Selecionar Linguagem (57 suportadas)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(460.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(390.0)
+                        .hint_text("Filtrar linguagem (ex.: Rust, Java, TypeScript, SQL)..."),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            let q = state.query.trim().to_ascii_lowercase();
+            let filtered: Vec<LanguageId> = LanguageId::all()
+                .iter()
+                .copied()
+                .filter(|l| q.is_empty() || l.display_name().to_ascii_lowercase().contains(&q))
+                .collect();
+
+            let enter = handle_list_nav(ui, &mut state.selected_idx, filtered.len());
+            if enter && !filtered.is_empty() {
+                action = Some(PaletteAction::SetActiveLanguage(filtered[state.selected_idx]));
+                close_now = true;
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for (idx, lang) in filtered.iter().enumerate() {
+                        let is_sel = idx == state.selected_idx;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.short_badge())
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(to_color(lang.badge_color())),
+                            );
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(lang.display_name())
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PaletteAction::SetActiveLanguage(*lang));
+                                close_now = true;
+                            }
+                        });
+                    }
+                });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_tasks_picker(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    tasks: &[WorkspaceTask],
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Executar Tarefa do Projeto (Ctrl+Shift+B)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(540.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(470.0)
+                        .hint_text("Filtrar tarefa (cargo, maven, gradle, npm, make, pytest)..."),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            let q = state.query.trim().to_ascii_lowercase();
+            let filtered: Vec<&WorkspaceTask> = tasks
+                .iter()
+                .filter(|t| {
+                    q.is_empty()
+                        || t.label.to_ascii_lowercase().contains(&q)
+                        || t.command.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Nenhuma tarefa detectada automaticamente (abra um projeto Cargo, Maven, Gradle, Node, Go, Python ou Make).",
+                    )
+                    .small()
+                    .color(to_color(palette.text_muted)),
+                );
+                return;
+            }
+
+            let enter = handle_list_nav(ui, &mut state.selected_idx, filtered.len());
+            if enter {
+                action = Some(PaletteAction::RunTask(
+                    filtered[state.selected_idx].command.clone(),
+                ));
+                close_now = true;
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for (idx, task) in filtered.iter().enumerate() {
+                        let is_sel = idx == state.selected_idx;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("[{}]", task.category))
+                                    .monospace()
+                                    .small()
+                                    .color(to_color(palette.accent)),
+                            );
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(&task.label)
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PaletteAction::RunTask(task.command.clone()));
+                                close_now = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&task.command)
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(palette.text_muted)),
+                                );
+                            });
+                        });
+                    }
+                });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_tab_switcher(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    open_tabs: &[TabEntry],
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Abas Abertas (Ctrl+E)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(480.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(410.0)
+                        .hint_text("Filtrar aba aberta..."),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            let q = state.query.trim().to_ascii_lowercase();
+            let filtered: Vec<&TabEntry> = open_tabs
+                .iter()
+                .filter(|t| q.is_empty() || t.title.to_ascii_lowercase().contains(&q))
+                .collect();
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new("Nenhuma aba aberta.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            }
+
+            let enter = handle_list_nav(ui, &mut state.selected_idx, filtered.len());
+            if enter {
+                action = Some(PaletteAction::SelectTab(filtered[state.selected_idx].index));
+                close_now = true;
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for (idx, tab) in filtered.iter().enumerate() {
+                        let is_sel = idx == state.selected_idx;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(tab.badge)
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(to_color(tab.badge_color)),
+                            );
+                            let label = if tab.dirty {
+                                format!("{} ●", tab.title)
+                            } else {
+                                tab.title.clone()
+                            };
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(label)
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PaletteAction::SelectTab(tab.index));
+                                close_now = true;
+                            }
+                        });
+                    }
+                });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_symbol_picker(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    symbols: &[OutlineSymbol],
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Ir para Símbolo no Arquivo (Ctrl+Shift+O)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(520.0)
+        .max_width(560.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(450.0)
+                        .hint_text("Filtrar funções, classes, structs, seções..."),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.add_space(6.0);
+
+            let q = state.query.trim().to_ascii_lowercase();
+            let filtered: Vec<&OutlineSymbol> = symbols
+                .iter()
+                .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q))
+                .collect();
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new("Nenhum símbolo encontrado no arquivo ativo.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            }
+
+            let enter = handle_list_nav(ui, &mut state.selected_idx, filtered.len());
+            if enter {
+                action = Some(PaletteAction::JumpToLine(filtered[state.selected_idx].line));
+                close_now = true;
+            }
+
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for (idx, sym) in filtered.iter().enumerate() {
+                        let is_sel = idx == state.selected_idx;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(sym.kind.badge())
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(to_color(sym.kind.color())),
+                            );
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(&sym.name)
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PaletteAction::JumpToLine(sym.line));
+                                close_now = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("L{}", sym.line + 1))
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(palette.text_muted)),
+                                );
+                            });
+                        });
+                    }
+                });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_go_to_line(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Ir para Linha (Ctrl+G)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+        .default_width(360.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .desired_width(280.0)
+                        .hint_text("Número da linha (ex.: 140)"),
+                );
+                resp.request_focus();
+                if ui.small_button("Esc").clicked() {
+                    close_now = true;
+                }
+            });
+            if ui.input(|i| i.key_pressed(Key::Enter))
+                && let Ok(n) = state.query.trim().parse::<usize>()
+                && n > 0
+            {
+                action = Some(PaletteAction::JumpToLine(n.saturating_sub(1)));
+                close_now = true;
+            }
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}
+
+fn render_settings_modal(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    settings: &mut StudioSettings,
+    palette: ThemePalette,
+) -> Option<PaletteAction> {
+    let mut action = None;
+    let mut close_now = false;
+
+    egui::Window::new("Configurações do CreatingJ Studio (Ctrl+,)")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 48.0])
+        .default_width(480.0)
+        .frame(modal_frame(palette))
+        .show(ctx, |ui| {
+            ui.label(RichText::new("Tema visual").strong().small());
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut settings.theme,
+                    ThemeKind::Dark,
+                    ThemeKind::Dark.display_name(),
+                );
+                ui.selectable_value(
+                    &mut settings.theme,
+                    ThemeKind::Midnight,
+                    ThemeKind::Midnight.display_name(),
+                );
+                ui.selectable_value(
+                    &mut settings.theme,
+                    ThemeKind::Light,
+                    ThemeKind::Light.display_name(),
+                );
+            });
+            ui.separator();
+
+            ui.label(RichText::new("Editor").strong().small());
+            ui.horizontal(|ui| {
+                ui.label("Fonte:");
+                ui.add(egui::Slider::new(&mut settings.editor.font_size, 11.0..=22.0).step_by(0.5));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Indentação:");
+                ui.selectable_value(&mut settings.editor.tab_size, 2, "2 espaços");
+                ui.selectable_value(&mut settings.editor.tab_size, 4, "4 espaços");
+                ui.checkbox(&mut settings.editor.show_line_numbers, "Números de linha");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Guia de coluna:");
+                ui.selectable_value(&mut settings.editor.wrap_guide_column, None, "Off");
+                ui.selectable_value(&mut settings.editor.wrap_guide_column, Some(80), "80");
+                ui.selectable_value(&mut settings.editor.wrap_guide_column, Some(100), "100");
+                ui.selectable_value(&mut settings.editor.wrap_guide_column, Some(120), "120");
+            });
+            ui.separator();
+
+            ui.label(RichText::new("Servidor CreatingJ Backend").strong().small());
+            ui.add(
+                egui::TextEdit::singleline(&mut state.settings_api_input)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("https://api-creatingj.jgnx.com.br"),
+            );
+            ui.label(
+                RichText::new("URL Web (opcional, apenas para login PKCE):")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.settings_web_input)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("http://localhost:4200"),
+            );
+
+            if let Some(err) = &state.settings_error {
+                ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Salvar em studio-settings.json").clicked() {
+                    let prev_api = settings.platform.api_base_url.clone();
+                    let prev_web = settings.platform.web_app_url.clone();
+                    state
+                        .settings_api_input
+                        .trim()
+                        .clone_into(&mut settings.platform.api_base_url);
+                    state
+                        .settings_web_input
+                        .trim()
+                        .clone_into(&mut settings.platform.web_app_url);
+                    if let Err(err) = settings.validate() {
+                        settings.platform.api_base_url = prev_api;
+                        settings.platform.web_app_url = prev_web;
+                        state.settings_error = Some(err.to_string());
+                    } else {
+                        action = Some(PaletteAction::SaveSettings);
+                        close_now = true;
+                    }
+                }
+                if ui.button("Fechar").clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if close_now {
+        state.close();
+    }
+    action
+}

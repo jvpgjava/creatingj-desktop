@@ -2,12 +2,15 @@ use crate::to_color;
 use creatingj_search::{SearchOptions, SearchReport, quick_find_files, search_workspace};
 use creatingj_settings::ThemePalette;
 use creatingj_syntax::LanguageId;
-use creatingj_workspace::LazyFileTree;
-use eframe::egui::{self, RichText, ScrollArea, TextEdit};
+use creatingj_workspace::{LazyFileTree, safe_resolve};
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
 pub enum SidebarAction {
+    PickFolder,
+    PickFile,
     OpenWorkspace(PathBuf),
     OpenFile {
         path: PathBuf,
@@ -15,6 +18,20 @@ pub enum SidebarAction {
         col: Option<usize>,
     },
     Notice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerPrompt {
+    NewFile,
+    NewFolder,
+    Rename { target: PathBuf, original_name: String },
+    ConfirmDelete { target: PathBuf, display: String },
+}
+
+#[derive(Default)]
+pub struct ExplorerCrudState {
+    pub prompt: Option<ExplorerPrompt>,
+    pub input: String,
 }
 
 #[derive(Default)]
@@ -58,43 +75,60 @@ impl SearchState {
 #[allow(clippy::too_many_lines)]
 pub fn render_explorer_tab(
     ui: &mut egui::Ui,
-    workspace_input: &mut String,
     file_filter: &mut String,
+    crud: &mut ExplorerCrudState,
     tree: &mut Option<LazyFileTree>,
+    recent_workspaces: &[String],
     palette: ThemePalette,
 ) -> Option<SidebarAction> {
     let mut action = None;
 
-    ui.horizontal(|ui| {
-        let resp = ui.add(
-            TextEdit::singleline(workspace_input)
-                .desired_width(140.0)
-                .hint_text("Caminho da pasta..."),
-        );
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if ui.button("Abrir").clicked() || enter {
-            let path = PathBuf::from(workspace_input.trim());
-            if !path.as_os_str().is_empty() {
-                action = Some(SidebarAction::OpenWorkspace(path));
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(
+                RichText::new("Abrir Pasta...")
+                    .small()
+                    .strong()
+                    .color(to_color(palette.accent)),
+            )
+            .clicked()
+        {
+            action = Some(SidebarAction::PickFolder);
+        }
+        if ui.small_button("Arquivo...").clicked() {
+            action = Some(SidebarAction::PickFile);
+        }
+        if tree.is_some() {
+            if ui.small_button("+Arq").on_hover_text("Criar novo arquivo no workspace").clicked() {
+                crud.prompt = Some(ExplorerPrompt::NewFile);
+                crud.input.clear();
             }
+            if ui.small_button("+Dir").on_hover_text("Criar nova pasta no workspace").clicked() {
+                crud.prompt = Some(ExplorerPrompt::NewFolder);
+                crud.input.clear();
+            }
+        }
+        if let Some(ws) = tree.as_mut()
+            && ui.small_button("↻").on_hover_text("Atualizar árvore").clicked()
+            && let Err(err) = ws.refresh()
+        {
+            action = Some(SidebarAction::Notice(format!(
+                "Erro ao atualizar árvore: {err}"
+            )));
         }
     });
 
     if let Some(ws) = tree.as_mut() {
-        ui.horizontal(|ui| {
-            ui.add(
-                TextEdit::singleline(file_filter)
-                    .desired_width(140.0)
-                    .hint_text("Filtrar arquivo..."),
-            );
-            if ui.small_button("Atualizar").clicked()
-                && let Err(err) = ws.refresh()
-            {
-                action = Some(SidebarAction::Notice(format!(
-                    "Erro ao atualizar árvore: {err}"
-                )));
-            }
-        });
+        if let Some(crud_action) = render_crud_prompt(ui, crud, ws, palette) {
+            action = Some(crud_action);
+        }
+
+        ui.add_space(4.0);
+        ui.add(
+            TextEdit::singleline(file_filter)
+                .desired_width(f32::INFINITY)
+                .hint_text("Filtrar arquivos no workspace..."),
+        );
         ui.separator();
 
         let filter = file_filter.trim();
@@ -112,18 +146,22 @@ pub fn render_explorer_tab(
                             if entry.is_dir {
                                 let marker = if entry.expanded { "▾" } else { "▸" };
                                 let label = format!("{indent}{marker} {}", entry.name);
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(label)
-                                            .small()
-                                            .strong()
-                                            .color(to_color(palette.text_primary)),
-                                    )
-                                    .clicked()
-                                {
-                                    toggle_dir = Some(entry.relative_path);
+                                let resp = ui.selectable_label(
+                                    false,
+                                    RichText::new(label)
+                                        .small()
+                                        .strong()
+                                        .color(to_color(palette.text_primary)),
+                                );
+                                if resp.clicked() {
+                                    toggle_dir = Some(entry.relative_path.clone());
                                 }
+                                attach_entry_context_menu(
+                                    &resp,
+                                    crud,
+                                    &entry.full_path,
+                                    &entry.name,
+                                );
                             } else {
                                 let lang = LanguageId::from_path(Some(&entry.full_path));
                                 ui.label(
@@ -132,21 +170,25 @@ pub fn render_explorer_tab(
                                         .small()
                                         .color(to_color(lang.badge_color())),
                                 );
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(&entry.name)
-                                            .small()
-                                            .color(to_color(palette.text_primary)),
-                                    )
-                                    .clicked()
-                                {
+                                let resp = ui.selectable_label(
+                                    false,
+                                    RichText::new(&entry.name)
+                                        .small()
+                                        .color(to_color(palette.text_primary)),
+                                );
+                                if resp.clicked() {
                                     action = Some(SidebarAction::OpenFile {
-                                        path: entry.full_path,
+                                        path: entry.full_path.clone(),
                                         line: None,
                                         col: None,
                                     });
                                 }
+                                attach_entry_context_menu(
+                                    &resp,
+                                    crud,
+                                    &entry.full_path,
+                                    &entry.name,
+                                );
                             }
                         });
                     }
@@ -183,14 +225,277 @@ pub fn render_explorer_tab(
                 });
         }
     } else {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Informe uma pasta acima ou passe o caminho pela linha de comando.")
-                .small()
-                .color(to_color(palette.text_muted)),
-        );
+        ui.add_space(10.0);
+        Frame::new()
+            .fill(to_color(palette.bg_elevated).linear_multiply(0.5))
+            .stroke(Stroke::new(0.5, to_color(palette.border)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Nenhum projeto aberto")
+                        .strong()
+                        .small()
+                        .color(to_color(palette.text_primary)),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Clique em 'Abrir Pasta...' (Ctrl+O) ou arraste uma pasta para esta janela.",
+                    )
+                    .small()
+                    .color(to_color(palette.text_muted)),
+                );
+            });
+
+        if !recent_workspaces.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("PROJETOS RECENTES")
+                    .small()
+                    .strong()
+                    .color(to_color(palette.text_muted)),
+            );
+            ui.add_space(4.0);
+            for recent in recent_workspaces {
+                let pb = PathBuf::from(recent);
+                let folder_name = pb
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(recent.as_str());
+                if ui
+                    .selectable_label(
+                        false,
+                        RichText::new(folder_name)
+                            .small()
+                            .strong()
+                            .color(to_color(palette.accent_secondary)),
+                    )
+                    .on_hover_text(recent)
+                    .clicked()
+                {
+                    action = Some(SidebarAction::OpenWorkspace(pb));
+                }
+            }
+        }
     }
 
+    action
+}
+
+fn attach_entry_context_menu(
+    resp: &egui::Response,
+    crud: &mut ExplorerCrudState,
+    full_path: &std::path::Path,
+    name: &str,
+) {
+    resp.context_menu(|ui| {
+        if ui.button("Renomear...").clicked() {
+            crud.prompt = Some(ExplorerPrompt::Rename {
+                target: full_path.to_path_buf(),
+                original_name: name.to_owned(),
+            });
+            name.clone_into(&mut crud.input);
+            ui.close();
+        }
+        if ui.button("Excluir...").clicked() {
+            crud.prompt = Some(ExplorerPrompt::ConfirmDelete {
+                target: full_path.to_path_buf(),
+                display: name.to_owned(),
+            });
+            ui.close();
+        }
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_crud_prompt(
+    ui: &mut egui::Ui,
+    crud: &mut ExplorerCrudState,
+    ws: &mut LazyFileTree,
+    palette: ThemePalette,
+) -> Option<SidebarAction> {
+    let prompt = crud.prompt.clone()?;
+    let mut action = None;
+    let mut dismiss = false;
+
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(0.8, to_color(palette.accent)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| match prompt {
+            ExplorerPrompt::NewFile => {
+                ui.label(RichText::new("Novo arquivo (caminho relativo):").small().strong());
+                let resp = ui.add(
+                    TextEdit::singleline(&mut crud.input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("ex.: src/novo.rs"),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Criar").clicked() || enter {
+                        let rel = crud.input.trim();
+                        if !rel.is_empty() {
+                            match safe_resolve(ws.root(), std::path::Path::new(rel)) {
+                                Ok(full) => {
+                                    if let Some(parent) = full.parent() {
+                                        let _ = fs::create_dir_all(parent);
+                                    }
+                                    match fs::write(&full, "") {
+                                        Ok(()) => {
+                                            let _ = ws.refresh();
+                                            action = Some(SidebarAction::OpenFile {
+                                                path: full,
+                                                line: None,
+                                                col: None,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            action = Some(SidebarAction::Notice(format!(
+                                                "Erro ao criar arquivo: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    action = Some(SidebarAction::Notice(format!(
+                                        "Caminho bloqueado: {e}"
+                                    )));
+                                }
+                            }
+                            dismiss = true;
+                        }
+                    }
+                    if ui.small_button("Cancelar").clicked() {
+                        dismiss = true;
+                    }
+                });
+            }
+            ExplorerPrompt::NewFolder => {
+                ui.label(RichText::new("Nova pasta (caminho relativo):").small().strong());
+                let resp = ui.add(
+                    TextEdit::singleline(&mut crud.input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("ex.: src/components"),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Criar").clicked() || enter {
+                        let rel = crud.input.trim();
+                        if !rel.is_empty() {
+                            match safe_resolve(ws.root(), std::path::Path::new(rel)) {
+                                Ok(full) => match fs::create_dir_all(&full) {
+                                    Ok(()) => {
+                                        let _ = ws.refresh();
+                                        action = Some(SidebarAction::Notice(format!(
+                                            "Pasta criada: {rel}"
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        action = Some(SidebarAction::Notice(format!(
+                                            "Erro ao criar pasta: {e}"
+                                        )));
+                                    }
+                                },
+                                Err(e) => {
+                                    action = Some(SidebarAction::Notice(format!(
+                                        "Caminho bloqueado: {e}"
+                                    )));
+                                }
+                            }
+                            dismiss = true;
+                        }
+                    }
+                    if ui.small_button("Cancelar").clicked() {
+                        dismiss = true;
+                    }
+                });
+            }
+            ExplorerPrompt::Rename {
+                target,
+                original_name,
+            } => {
+                ui.label(
+                    RichText::new(format!("Renomear '{original_name}':"))
+                        .small()
+                        .strong(),
+                );
+                let resp =
+                    ui.add(TextEdit::singleline(&mut crud.input).desired_width(f32::INFINITY));
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Salvar").clicked() || enter {
+                        let next_name = crud.input.trim();
+                        if !next_name.is_empty()
+                            && !next_name.contains('/')
+                            && !next_name.contains('\\')
+                            && let Some(parent) = target.parent()
+                        {
+                            let dest = parent.join(next_name);
+                            match fs::rename(&target, &dest) {
+                                Ok(()) => {
+                                    let _ = ws.refresh();
+                                    action = Some(SidebarAction::Notice(format!(
+                                        "Renomeado para {next_name}."
+                                    )));
+                                }
+                                Err(e) => {
+                                    action = Some(SidebarAction::Notice(format!(
+                                        "Erro ao renomear: {e}"
+                                    )));
+                                }
+                            }
+                        }
+                        dismiss = true;
+                    }
+                    if ui.small_button("Cancelar").clicked() {
+                        dismiss = true;
+                    }
+                });
+            }
+            ExplorerPrompt::ConfirmDelete { target, display } => {
+                ui.label(
+                    RichText::new(format!("Excluir '{display}' do disco?"))
+                        .small()
+                        .strong()
+                        .color(to_color(palette.danger)),
+                );
+                ui.horizontal(|ui| {
+                    if ui.small_button("Confirmar exclusão").clicked() {
+                        let res = if target.is_dir() {
+                            fs::remove_dir_all(&target)
+                        } else {
+                            fs::remove_file(&target)
+                        };
+                        match res {
+                            Ok(()) => {
+                                let _ = ws.refresh();
+                                action = Some(SidebarAction::Notice(format!(
+                                    "'{display}' excluído."
+                                )));
+                            }
+                            Err(e) => {
+                                action = Some(SidebarAction::Notice(format!(
+                                    "Erro ao excluir: {e}"
+                                )));
+                            }
+                        }
+                        dismiss = true;
+                    }
+                    if ui.small_button("Cancelar").clicked() {
+                        dismiss = true;
+                    }
+                });
+            }
+        });
+
+    if dismiss {
+        crud.prompt = None;
+        crud.input.clear();
+    }
     action
 }
 
@@ -204,7 +509,7 @@ pub fn render_search_tab(
 
     let Some(ws) = tree else {
         ui.label(
-            RichText::new("Abra um workspace para buscar nos arquivos.")
+            RichText::new("Abra um workspace (Ctrl+O) para buscar nos arquivos.")
                 .small()
                 .color(to_color(palette.text_muted)),
         );
@@ -214,7 +519,7 @@ pub fn render_search_tab(
     ui.horizontal(|ui| {
         let resp = ui.add(
             TextEdit::singleline(&mut search.query)
-                .desired_width(140.0)
+                .desired_width((ui.available_width() - 62.0).max(80.0))
                 .hint_text("Buscar texto..."),
         );
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

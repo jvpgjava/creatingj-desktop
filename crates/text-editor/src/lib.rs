@@ -116,6 +116,15 @@ impl TextEditor {
         self.buffer.line_ending()
     }
 
+    pub fn toggle_line_ending(&mut self) -> LineEnding {
+        let next = match self.buffer.line_ending() {
+            LineEnding::Lf => LineEnding::CrLf,
+            LineEnding::CrLf => LineEnding::Lf,
+        };
+        self.buffer.set_line_ending(next);
+        next
+    }
+
     pub fn len_lines(&self) -> usize {
         self.buffer.len_lines()
     }
@@ -161,17 +170,378 @@ impl TextEditor {
         }
     }
 
-    pub fn insert_newline_with_indent(&mut self) {
-        let cursor_line = self.cursor_point().line;
-        let current_line_text = self.buffer.line_text_without_newline(cursor_line);
+    pub fn insert_newline_with_indent(&mut self, tab_size: usize, insert_spaces: bool) {
+        let pt = self.cursor_point();
+        let current_line_text = self.buffer.line_text_without_newline(pt.line);
         let indent: String = current_line_text
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
-        let mut insertion = String::with_capacity(1 + indent.len());
+        let before_cursor: String = current_line_text.chars().take(pt.col).collect();
+        let trimmed_before = before_cursor.trim_end();
+        let extra = trimmed_before.ends_with('{')
+            || trimmed_before.ends_with(':')
+            || trimmed_before.ends_with('(')
+            || trimmed_before.ends_with('[');
+        let mut insertion = String::with_capacity(1 + indent.len() + tab_size);
         insertion.push('\n');
         insertion.push_str(&indent);
+        if extra {
+            if insert_spaces {
+                insertion.push_str(&" ".repeat(tab_size.clamp(1, 8)));
+            } else {
+                insertion.push('\t');
+            }
+        }
         self.insert_text(&insertion);
+    }
+
+    pub fn outdent_current_line(&mut self, tab_size: usize) {
+        let line = self.cursor_point().line;
+        let text = self.buffer.line_text_without_newline(line);
+        let remove = if text.starts_with('\t') {
+            1
+        } else {
+            text.chars()
+                .take(tab_size.clamp(1, 8))
+                .take_while(|&c| c == ' ')
+                .count()
+        };
+        if remove == 0 {
+            return;
+        }
+        let line_start = self.buffer.line_to_char(line);
+        let old_head = self.selection.head;
+        if self
+            .buffer
+            .delete(TextRange::normalized(line_start, line_start + remove))
+            .is_ok()
+        {
+            let next_head = old_head.saturating_sub(remove).max(line_start);
+            self.selection = Selection::caret(next_head.min(self.buffer.len_chars()));
+            self.preferred_col = None;
+        }
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        let mut pos = self.selection.head;
+        if pos == 0 {
+            return;
+        }
+        let text: Vec<char> = self.buffer.to_lf_string().chars().collect();
+        pos = pos.min(text.len());
+        while pos > 0 && !is_word_char(text[pos - 1]) {
+            pos -= 1;
+        }
+        while pos > 0 && is_word_char(text[pos - 1]) {
+            pos -= 1;
+        }
+        self.set_cursor_char(pos, extend);
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        let text: Vec<char> = self.buffer.to_lf_string().chars().collect();
+        let mut pos = self.selection.head.min(text.len());
+        while pos < text.len() && is_word_char(text[pos]) {
+            pos += 1;
+        }
+        while pos < text.len() && !is_word_char(text[pos]) {
+            pos += 1;
+        }
+        self.set_cursor_char(pos, extend);
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if !self.selection.is_empty() {
+            self.backspace();
+            return;
+        }
+        let end = self.selection.head;
+        self.move_word_left(false);
+        let start = self.selection.head;
+        if end > start
+            && let Ok(pos) = self.buffer.delete(TextRange::normalized(start, end))
+        {
+            self.selection = Selection::caret(pos);
+            self.preferred_col = None;
+        }
+    }
+
+    pub fn move_doc_start(&mut self, extend: bool) {
+        self.set_cursor_char(0, extend);
+    }
+
+    pub fn move_doc_end(&mut self, extend: bool) {
+        let end = self.buffer.len_chars();
+        self.set_cursor_char(end, extend);
+    }
+
+    pub fn duplicate_current_line(&mut self) {
+        let pt = self.cursor_point();
+        let line_text = self.buffer.line_text_without_newline(pt.line);
+        let line_end = self.buffer.line_to_char(pt.line) + line_text.chars().count();
+        let insert = format!("\n{line_text}");
+        if self
+            .buffer
+            .replace(TextRange::normalized(line_end, line_end), &insert)
+            .is_ok()
+        {
+            self.set_cursor_point(
+                Point {
+                    line: pt.line + 1,
+                    col: pt.col,
+                },
+                false,
+            );
+        }
+    }
+
+    pub fn delete_current_line(&mut self) {
+        let pt = self.cursor_point();
+        let line_start = self.buffer.line_to_char(pt.line);
+        let total = self.buffer.len_lines();
+        let del_end = if pt.line + 1 < total {
+            self.buffer.line_to_char(pt.line + 1)
+        } else {
+            self.buffer.len_chars()
+        };
+        let del_start = if pt.line + 1 == total && pt.line > 0 {
+            line_start.saturating_sub(1)
+        } else {
+            line_start
+        };
+        if let Ok(pos) = self.buffer.delete(TextRange::normalized(del_start, del_end)) {
+            self.selection = Selection::caret(pos.min(self.buffer.len_chars()));
+            self.preferred_col = None;
+        }
+    }
+
+    pub fn move_current_line_up(&mut self) {
+        let pt = self.cursor_point();
+        if pt.line == 0 {
+            return;
+        }
+        let prev = self.buffer.line_text_without_newline(pt.line - 1);
+        let curr = self.buffer.line_text_without_newline(pt.line);
+        let start = self.buffer.line_to_char(pt.line - 1);
+        let end = self.buffer.line_to_char(pt.line) + curr.chars().count();
+        let swapped = format!("{curr}\n{prev}");
+        if self
+            .buffer
+            .replace(TextRange::normalized(start, end), &swapped)
+            .is_ok()
+        {
+            self.set_cursor_point(
+                Point {
+                    line: pt.line - 1,
+                    col: pt.col,
+                },
+                false,
+            );
+        }
+    }
+
+    pub fn move_current_line_down(&mut self) {
+        let pt = self.cursor_point();
+        if pt.line + 1 >= self.buffer.len_lines() {
+            return;
+        }
+        let curr = self.buffer.line_text_without_newline(pt.line);
+        let next = self.buffer.line_text_without_newline(pt.line + 1);
+        let start = self.buffer.line_to_char(pt.line);
+        let end = self.buffer.line_to_char(pt.line + 1) + next.chars().count();
+        let swapped = format!("{next}\n{curr}");
+        if self
+            .buffer
+            .replace(TextRange::normalized(start, end), &swapped)
+            .is_ok()
+        {
+            self.set_cursor_point(
+                Point {
+                    line: pt.line + 1,
+                    col: pt.col,
+                },
+                false,
+            );
+        }
+    }
+
+    pub fn toggle_line_comment(&mut self, prefix: &str) {
+        let range = self.selection.range();
+        let start_line = self.buffer.char_to_point(range.start).line;
+        let end_line = self.buffer.char_to_point(range.end).line;
+        let with_space = format!("{prefix} ");
+        let mut all_commented = true;
+        for line_idx in start_line..=end_line {
+            let text = self.buffer.line_text_without_newline(line_idx);
+            let trimmed = text.trim_start();
+            if !trimmed.is_empty() && !trimmed.starts_with(prefix) {
+                all_commented = false;
+                break;
+            }
+        }
+        for line_idx in (start_line..=end_line).rev() {
+            let text = self.buffer.line_text_without_newline(line_idx);
+            let indent_chars = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let line_start = self.buffer.line_to_char(line_idx);
+            let trimmed = text.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if all_commented {
+                let remove_len = if trimmed.starts_with(&with_space) {
+                    with_space.chars().count()
+                } else {
+                    prefix.chars().count()
+                };
+                let from = line_start + indent_chars;
+                let _ = self.buffer.delete(TextRange::normalized(from, from + remove_len));
+            } else {
+                let at = line_start + indent_chars;
+                let _ = self.buffer.replace(TextRange::normalized(at, at), &with_space);
+            }
+        }
+        self.selection = Selection::caret(self.selection.head.min(self.buffer.len_chars()));
+        self.preferred_col = None;
+    }
+
+    pub fn select_current_word_or_next(&mut self) -> bool {
+        if self.selection.is_empty() {
+            let pt = self.cursor_point();
+            let line = self.buffer.line_text_without_newline(pt.line);
+            let chars: Vec<char> = line.chars().collect();
+            if chars.is_empty() {
+                return false;
+            }
+            let idx = pt.col.min(chars.len().saturating_sub(1));
+            if !is_word_char(chars[idx]) {
+                return false;
+            }
+            let mut start = idx;
+            while start > 0 && is_word_char(chars[start - 1]) {
+                start -= 1;
+            }
+            let mut end = idx + 1;
+            while end < chars.len() && is_word_char(chars[end]) {
+                end += 1;
+            }
+            self.set_cursor_point(Point { line: pt.line, col: start }, false);
+            self.set_cursor_point(Point { line: pt.line, col: end }, true);
+            return true;
+        }
+
+        let needle = self.selected_text();
+        if needle.is_empty() {
+            return false;
+        }
+        let full = self.buffer.to_lf_string();
+        let after_char = self.selection.range().end;
+        let after_byte = char_index_to_byte(&full, after_char);
+        let found_byte = full[after_byte..]
+            .find(&needle)
+            .map(|rel| after_byte + rel)
+            .or_else(|| full[..after_byte].find(&needle));
+        if let Some(byte_pos) = found_byte {
+            let char_start = full[..byte_pos].chars().count();
+            let char_end = char_start + needle.chars().count();
+            self.selection = Selection {
+                anchor: char_start,
+                head: char_end,
+            };
+            self.preferred_col = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn replace_all_occurrences(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let full = self.buffer.to_lf_string();
+        let (haystack, needle) = if case_sensitive {
+            (full.clone(), query.to_owned())
+        } else {
+            (full.to_ascii_lowercase(), query.to_ascii_lowercase())
+        };
+        let mut ranges = Vec::new();
+        let mut byte_off = 0;
+        while let Some(rel) = haystack[byte_off..].find(&needle) {
+            let abs = byte_off + rel;
+            let c_start = haystack[..abs].chars().count();
+            let c_end = c_start + query.chars().count();
+            ranges.push(TextRange::normalized(c_start, c_end));
+            byte_off = abs + needle.len().max(1);
+        }
+        let count = ranges.len();
+        for r in ranges.into_iter().rev() {
+            let _ = self.buffer.replace(r, replacement);
+        }
+        if count > 0 {
+            self.selection = Selection::caret(self.selection.head.min(self.buffer.len_chars()));
+            self.preferred_col = None;
+        }
+        count
+    }
+
+    pub fn matching_bracket_pair(&self) -> Option<(Point, Point)> {
+        let full = self.buffer.to_lf_string();
+        let chars: Vec<char> = full.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let head = self.selection.head.min(chars.len());
+        let candidates = [
+            (head < chars.len()).then_some(head),
+            (head > 0).then_some(head - 1),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            let ch = chars[cand];
+            let (open, close, forward) = match ch {
+                '(' => ('(', ')', true),
+                '[' => ('[', ']', true),
+                '{' => ('{', '}', true),
+                ')' => ('(', ')', false),
+                ']' => ('[', ']', false),
+                '}' => ('{', '}', false),
+                _ => continue,
+            };
+            let mut depth = 0i32;
+            let limit = 8_000usize;
+            if forward {
+                for (steps, &c) in chars[cand..].iter().enumerate().take(limit) {
+                    if c == open {
+                        depth += 1;
+                    } else if c == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            let target = cand + steps;
+                            return Some((
+                                self.buffer.char_to_point(cand),
+                                self.buffer.char_to_point(target),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let start = cand.saturating_sub(limit);
+                for idx in (start..=cand).rev() {
+                    if chars[idx] == close {
+                        depth += 1;
+                    } else if chars[idx] == open {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((
+                                self.buffer.char_to_point(cand),
+                                self.buffer.char_to_point(idx),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn insert_tab(&mut self, tab_size: usize, insert_spaces: bool) {
@@ -333,6 +703,16 @@ impl TextEditor {
     }
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn char_index_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,7 +721,7 @@ mod tests {
     fn supports_insert_selection_cut_undo_redo_and_auto_indent() {
         let mut editor = TextEditor::from_text("fn main() {\n    let x = 1;\n}", None);
         editor.set_cursor_point(Point { line: 1, col: 14 }, false);
-        editor.insert_newline_with_indent();
+        editor.insert_newline_with_indent(4, true);
         editor.insert_text("let y = 2;");
 
         assert_eq!(
@@ -364,6 +744,31 @@ mod tests {
             editor.buffer().to_lf_string(),
             "fn main() {\n    let x = 1;\n\n}"
         );
+    }
+
+    #[test]
+    fn supports_comment_toggle_line_move_duplicate_replace_and_brackets() {
+        let mut editor = TextEditor::from_text("fn a() {\n    let x = 1;\n    let y = x;\n}", None);
+        editor.set_cursor_point(Point { line: 1, col: 4 }, false);
+        editor.toggle_line_comment("//");
+        assert!(editor.buffer().line_text_without_newline(1).contains("// let x = 1;"));
+        editor.toggle_line_comment("//");
+        assert_eq!(editor.buffer().line_text_without_newline(1), "    let x = 1;");
+
+        editor.move_current_line_down();
+        assert_eq!(editor.buffer().line_text_without_newline(1), "    let y = x;");
+        assert_eq!(editor.buffer().line_text_without_newline(2), "    let x = 1;");
+
+        editor.duplicate_current_line();
+        assert_eq!(editor.len_lines(), 5);
+
+        let replaced = editor.replace_all_occurrences("let", "const", true);
+        assert_eq!(replaced, 3);
+
+        editor.set_cursor_point(Point { line: 0, col: 7 }, false);
+        let pair = editor.matching_bracket_pair().expect("should match braces");
+        assert_eq!(pair.0, Point { line: 0, col: 7 });
+        assert_eq!(pair.1, Point { line: 4, col: 0 });
     }
 
     #[test]

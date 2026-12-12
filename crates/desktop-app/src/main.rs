@@ -1,4 +1,4 @@
-use creatingj_settings::StudioSettings;
+use creatingj_settings::{StudioSettings, default_settings_path};
 use creatingj_syntax::{LanguageId, LexerState, highlight_line};
 use creatingj_telemetry::{BaselineReport, measure_current_process_rss_kib};
 use creatingj_text_buffer::TextBuffer;
@@ -65,14 +65,10 @@ fn main() -> ExitCode {
 }
 
 fn load_user_settings() -> StudioSettings {
-    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
-    if let Some(home_dir) = home {
-        let cfg_path = PathBuf::from(home_dir)
-            .join(".creatingj")
-            .join("studio-settings.json");
-        if let Ok(loaded) = StudioSettings::load_or_default(&cfg_path) {
-            return loaded;
-        }
+    if let Some(cfg_path) = default_settings_path()
+        && let Ok(loaded) = StudioSettings::load_or_default(&cfg_path)
+    {
+        return loaded;
     }
     StudioSettings::default_workspace_layout()
 }

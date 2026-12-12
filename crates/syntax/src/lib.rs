@@ -342,6 +342,98 @@ impl LanguageId {
         }
     }
 
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Rust,
+            Self::Java,
+            Self::Kotlin,
+            Self::Scala,
+            Self::Groovy,
+            Self::TypeScript,
+            Self::JavaScript,
+            Self::Tsx,
+            Self::Jsx,
+            Self::Html,
+            Self::Css,
+            Self::Scss,
+            Self::Vue,
+            Self::Svelte,
+            Self::Astro,
+            Self::Python,
+            Self::Go,
+            Self::C,
+            Self::Cpp,
+            Self::CSharp,
+            Self::FSharp,
+            Self::Swift,
+            Self::ObjectiveC,
+            Self::Dart,
+            Self::Php,
+            Self::Ruby,
+            Self::Elixir,
+            Self::Erlang,
+            Self::Haskell,
+            Self::Lua,
+            Self::Zig,
+            Self::Nim,
+            Self::OCaml,
+            Self::Perl,
+            Self::R,
+            Self::Julia,
+            Self::Shell,
+            Self::PowerShell,
+            Self::Batch,
+            Self::Sql,
+            Self::GraphQl,
+            Self::Protobuf,
+            Self::Json,
+            Self::Yaml,
+            Self::Toml,
+            Self::Xml,
+            Self::Ini,
+            Self::Markdown,
+            Self::Dockerfile,
+            Self::Makefile,
+            Self::CMake,
+            Self::Terraform,
+            Self::Nix,
+            Self::Prisma,
+            Self::Nginx,
+            Self::Diff,
+            Self::Assembly,
+            Self::PlainText,
+        ]
+    }
+
+    pub fn line_comment_prefix(self) -> &'static str {
+        match self {
+            Self::Python
+            | Self::Ruby
+            | Self::Elixir
+            | Self::Perl
+            | Self::R
+            | Self::Julia
+            | Self::Shell
+            | Self::PowerShell
+            | Self::Yaml
+            | Self::Toml
+            | Self::Dockerfile
+            | Self::Makefile
+            | Self::CMake
+            | Self::Terraform
+            | Self::Nix
+            | Self::Nginx
+            | Self::GraphQl
+            | Self::Nim
+            | Self::Ini => "#",
+            Self::Sql | Self::Haskell | Self::Lua => "--",
+            Self::Assembly => ";",
+            Self::Erlang => "%",
+            Self::Batch => "REM",
+            _ => "//",
+        }
+    }
+
     pub fn short_badge(self) -> &'static str {
         match self {
             Self::Rust => "RS",
@@ -745,26 +837,192 @@ pub struct LexerState {
 
 pub fn token_color(theme: ThemeKind, kind: TokenKind) -> Rgb {
     match (theme, kind) {
-        (ThemeKind::Dark, TokenKind::Plain) => Rgb(220, 224, 232),
-        (ThemeKind::Dark, TokenKind::Keyword) => Rgb(198, 120, 221),
-        (ThemeKind::Dark, TokenKind::ControlFlow) => Rgb(224, 108, 117),
-        (ThemeKind::Dark, TokenKind::TypeName) => Rgb(229, 192, 123),
-        (ThemeKind::Dark, TokenKind::Function) => Rgb(97, 175, 239),
-        (ThemeKind::Dark, TokenKind::StringLit) => Rgb(152, 195, 121),
-        (ThemeKind::Dark, TokenKind::Number | TokenKind::Constant) => Rgb(209, 154, 102),
-        (ThemeKind::Dark, TokenKind::Comment) => Rgb(106, 115, 134),
-        (ThemeKind::Dark, TokenKind::Attribute) => Rgb(86, 182, 194),
+        (ThemeKind::Dark, TokenKind::Plain) => Rgb(230, 234, 242),
+        (ThemeKind::Dark, TokenKind::Keyword) => Rgb(199, 134, 234),
+        (ThemeKind::Dark, TokenKind::ControlFlow) => Rgb(238, 120, 132),
+        (ThemeKind::Dark, TokenKind::TypeName) => Rgb(240, 180, 76),
+        (ThemeKind::Dark, TokenKind::Function) => Rgb(96, 184, 244),
+        (ThemeKind::Dark, TokenKind::StringLit) => Rgb(134, 210, 152),
+        (ThemeKind::Dark, TokenKind::Number | TokenKind::Constant) => Rgb(232, 162, 104),
+        (ThemeKind::Dark, TokenKind::Comment) => Rgb(110, 122, 144),
+        (ThemeKind::Dark, TokenKind::Attribute) => Rgb(86, 198, 208),
+
+        (ThemeKind::Midnight, TokenKind::Plain) => Rgb(226, 233, 246),
+        (ThemeKind::Midnight, TokenKind::Keyword) => Rgb(186, 148, 255),
+        (ThemeKind::Midnight, TokenKind::ControlFlow) => Rgb(248, 130, 148),
+        (ThemeKind::Midnight, TokenKind::TypeName) => Rgb(251, 198, 92),
+        (ThemeKind::Midnight, TokenKind::Function) => Rgb(103, 183, 255),
+        (ThemeKind::Midnight, TokenKind::StringLit) => Rgb(110, 231, 183),
+        (ThemeKind::Midnight, TokenKind::Number | TokenKind::Constant) => Rgb(244, 166, 114),
+        (ThemeKind::Midnight, TokenKind::Comment) => Rgb(106, 122, 152),
+        (ThemeKind::Midnight, TokenKind::Attribute) => Rgb(94, 220, 232),
 
         (ThemeKind::Light, TokenKind::Plain) => Rgb(24, 29, 38),
         (ThemeKind::Light, TokenKind::Keyword) => Rgb(147, 51, 234),
         (ThemeKind::Light, TokenKind::ControlFlow) => Rgb(207, 34, 46),
-        (ThemeKind::Light, TokenKind::TypeName) => Rgb(154, 103, 0),
+        (ThemeKind::Light, TokenKind::TypeName) => Rgb(166, 98, 0),
         (ThemeKind::Light, TokenKind::Function) => Rgb(9, 105, 218),
         (ThemeKind::Light, TokenKind::StringLit) => Rgb(17, 99, 41),
         (ThemeKind::Light, TokenKind::Number | TokenKind::Constant) => Rgb(180, 83, 9),
         (ThemeKind::Light, TokenKind::Comment) => Rgb(110, 119, 129),
         (ThemeKind::Light, TokenKind::Attribute) => Rgb(15, 118, 110),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolKind {
+    Function,
+    Type,
+    Section,
+    Constant,
+}
+
+impl SymbolKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Function => "fn",
+            Self::Type => "ty",
+            Self::Section => "##",
+            Self::Constant => "ct",
+        }
+    }
+
+    pub fn color(self) -> Rgb {
+        match self {
+            Self::Function => Rgb(96, 184, 244),
+            Self::Type => Rgb(240, 180, 76),
+            Self::Section => Rgb(134, 210, 152),
+            Self::Constant => Rgb(199, 134, 234),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineSymbol {
+    pub kind: SymbolKind,
+    pub name: String,
+    pub line: usize,
+}
+
+pub fn extract_outline_symbols(lang: LanguageId, text: &str) -> Vec<OutlineSymbol> {
+    const MAX_SYMBOLS: usize = 500;
+    let mut out = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        if out.len() >= MAX_SYMBOLS {
+            break;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        if let Some((kind, name)) = parse_symbol_line(lang, raw_line, trimmed) {
+            out.push(OutlineSymbol {
+                kind,
+                name,
+                line: idx,
+            });
+        }
+    }
+    out
+}
+
+fn parse_symbol_line(lang: LanguageId, raw: &str, trimmed: &str) -> Option<(SymbolKind, String)> {
+    if lang == LanguageId::Markdown {
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=4).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let title = trimmed[hashes..].trim();
+            if !title.is_empty() {
+                return Some((SymbolKind::Section, title.to_owned()));
+            }
+        }
+        return None;
+    }
+    if matches!(lang, LanguageId::Toml | LanguageId::Ini) {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+            return Some((SymbolKind::Section, trimmed[1..trimmed.len() - 1].to_owned()));
+        }
+        return None;
+    }
+    if lang == LanguageId::Yaml {
+        if !raw.starts_with(' ')
+            && !raw.starts_with('\t')
+            && !trimmed.starts_with('#')
+            && let Some((key, _)) = trimmed.split_once(':')
+            && !key.is_empty()
+            && key.len() <= 48
+        {
+            return Some((SymbolKind::Section, key.trim().to_owned()));
+        }
+        return None;
+    }
+    if lang == LanguageId::Dockerfile {
+        if let Some(rest) = trimmed.strip_prefix("FROM ") {
+            return Some((SymbolKind::Section, format!("FROM {}", rest.trim())));
+        }
+        return None;
+    }
+    parse_code_symbol(trimmed)
+}
+
+fn parse_code_symbol(trimmed: &str) -> Option<(SymbolKind, String)> {
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    for (i, &w) in words.iter().enumerate() {
+        let next = words.get(i + 1).copied();
+        match w {
+            "fn" | "def" | "func" | "fun" | "function" => {
+                if let Some(raw_name) = next {
+                    let clean = clean_ident(raw_name);
+                    if !clean.is_empty() {
+                        return Some((SymbolKind::Function, clean));
+                    }
+                }
+            }
+            "struct" | "enum" | "trait" | "class" | "interface" | "record" | "protocol"
+            | "object" | "type" => {
+                if let Some(raw_name) = next {
+                    let clean = clean_ident(raw_name);
+                    if !clean.is_empty() && clean.chars().next().is_some_and(char::is_alphabetic) {
+                        return Some((SymbolKind::Type, clean));
+                    }
+                }
+            }
+            "impl" | "mod" | "module" | "namespace" => {
+                if let Some(raw_name) = next {
+                    let clean = clean_ident(raw_name);
+                    if !clean.is_empty() {
+                        return Some((SymbolKind::Type, format!("{w} {clean}")));
+                    }
+                }
+            }
+            "const" | "static" => {
+                if i <= 2
+                    && let Some(raw_name) = next
+                {
+                    let clean = clean_ident(raw_name);
+                    if !clean.is_empty() {
+                        return Some((SymbolKind::Constant, clean));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn clean_ident(token: &str) -> String {
+    token
+        .trim_start_matches('&')
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1386,5 +1644,19 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(total_spans > 1_000);
         assert!(elapsed.as_millis() < 100, "1000-line highlight took too long: {elapsed:?}");
+    }
+
+    #[test]
+    fn extracts_outline_symbols_for_code_and_markdown() {
+        let rust_code = "pub struct Engine {}\nimpl Engine {\n    pub fn start() {}\n}\n";
+        let syms = extract_outline_symbols(LanguageId::Rust, rust_code);
+        assert!(syms.iter().any(|s| s.kind == SymbolKind::Type && s.name == "Engine"));
+        assert!(syms.iter().any(|s| s.kind == SymbolKind::Function && s.name == "start"));
+
+        let md = "# Guia\n## Instalacao\nTexto normal\n";
+        let md_syms = extract_outline_symbols(LanguageId::Markdown, md);
+        assert_eq!(md_syms.len(), 2);
+        assert_eq!(md_syms[0].name, "Guia");
+        assert_eq!(md_syms[1].name, "Instalacao");
     }
 }
