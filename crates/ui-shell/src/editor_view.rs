@@ -1,29 +1,38 @@
 use crate::to_color;
 use creatingj_settings::{EditorSettings, ThemeKind, ThemePalette};
-use creatingj_syntax::{LanguageId, LexerState, highlight_line, token_color};
+use creatingj_syntax::{
+    FrameworkId, LanguageId, LexerState, detect_file_framework, highlight_line, token_color,
+};
 use creatingj_text_buffer::Point;
 use creatingj_text_editor::TextEditor;
 use creatingj_workspace::FileStamp;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Color32, CornerRadius, Event, FontId, Frame, Key, Margin, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, Vec2,
+    self, Align, Color32, CornerRadius, Event, FontId, Frame, Key, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, Vec2,
 };
+use std::path::Path;
 
 pub struct OpenTab {
     pub editor: TextEditor,
     pub language: LanguageId,
+    pub framework: Option<FrameworkId>,
     pub disk_stamp: Option<FileStamp>,
     pub external_conflict: bool,
 }
 
 impl OpenTab {
     pub fn from_editor(editor: TextEditor) -> Self {
-        let language = LanguageId::from_path(editor.file_path());
+        let first_line = editor.buffer().line_text_without_newline(0);
+        let head_sample = sample_head_lines(&editor, 25);
+        let first_opt = (!first_line.is_empty()).then_some(first_line.as_str());
+        let language = LanguageId::detect(editor.file_path(), first_opt);
+        let framework = detect_file_framework(editor.file_path(), &head_sample);
         let disk_stamp = editor.file_path().and_then(|p| FileStamp::capture(p).ok());
         Self {
             editor,
             language,
+            framework,
             disk_stamp,
             external_conflict: false,
         }
@@ -69,6 +78,87 @@ pub enum SaveOutcome {
     Saved,
     NoPath,
     ExternalConflict,
+}
+
+pub fn render_breadcrumb_bar(
+    ui: &mut egui::Ui,
+    tab: &OpenTab,
+    workspace_root: Option<&Path>,
+    lsp_active: Option<&str>,
+    palette: ThemePalette,
+) -> bool {
+    let mut toggle_lsp = false;
+    Frame::new()
+        .fill(to_color(palette.bg_editor))
+        .stroke(Stroke::new(0.5, to_color(palette.border)))
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let crumbs = match (tab.editor.file_path(), workspace_root) {
+                    (Some(file), Some(root)) => file
+                        .strip_prefix(root)
+                        .unwrap_or(file)
+                        .to_string_lossy()
+                        .replace(['/', '\\'], " › "),
+                    (Some(file), None) => file.to_string_lossy().replace(['/', '\\'], " › "),
+                    (None, _) => tab.editor.title(),
+                };
+                ui.label(
+                    RichText::new(crumbs)
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+
+                if let Some(fw) = tab.framework {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(to_color(palette.accent).linear_multiply(0.14))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(fw.display_name())
+                                    .small()
+                                    .strong()
+                                    .color(to_color(palette.accent)),
+                            );
+                        });
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lsp_text = lsp_active
+                        .map_or_else(|| "LSP: off".to_owned(), |name| format!("LSP: {name}"));
+                    let lsp_color = if lsp_active.is_some() {
+                        to_color(palette.success)
+                    } else {
+                        to_color(palette.text_muted)
+                    };
+                    if ui
+                        .small_button(RichText::new(lsp_text).small().color(lsp_color))
+                        .clicked()
+                    {
+                        toggle_lsp = true;
+                    }
+                    ui.label(
+                        RichText::new(tab.language.display_name())
+                            .small()
+                            .color(to_color(tab.language.badge_color())),
+                    );
+                });
+            });
+        });
+    toggle_lsp
+}
+
+fn sample_head_lines(editor: &TextEditor, max_lines: usize) -> String {
+    let mut out = String::new();
+    let count = editor.len_lines().min(max_lines);
+    for idx in 0..count {
+        let line = editor.buffer().line_text_without_newline(idx);
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 pub fn render_conflict_banner(

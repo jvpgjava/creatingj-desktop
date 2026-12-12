@@ -1,6 +1,7 @@
 use crate::to_color;
 use creatingj_search::{SearchOptions, SearchReport, quick_find_files, search_workspace};
 use creatingj_settings::ThemePalette;
+use creatingj_syntax::LanguageId;
 use creatingj_workspace::LazyFileTree;
 use eframe::egui::{self, RichText, ScrollArea, TextEdit};
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ impl SearchState {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn render_explorer_tab(
     ui: &mut egui::Ui,
     workspace_input: &mut String,
@@ -105,23 +107,48 @@ pub fn render_explorer_tab(
                 .show(ui, |ui| {
                     for entry in entries {
                         let indent = "  ".repeat(entry.depth);
-                        let label = if entry.is_dir {
-                            let marker = if entry.expanded { "[-]" } else { "[+]" };
-                            format!("{indent}{marker} {}", entry.name)
-                        } else {
-                            format!("{indent}    {}", entry.name)
-                        };
-                        if ui.selectable_label(false, label).clicked() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             if entry.is_dir {
-                                toggle_dir = Some(entry.relative_path);
+                                let marker = if entry.expanded { "▾" } else { "▸" };
+                                let label = format!("{indent}{marker} {}", entry.name);
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(label)
+                                            .small()
+                                            .strong()
+                                            .color(to_color(palette.text_primary)),
+                                    )
+                                    .clicked()
+                                {
+                                    toggle_dir = Some(entry.relative_path);
+                                }
                             } else {
-                                action = Some(SidebarAction::OpenFile {
-                                    path: entry.full_path,
-                                    line: None,
-                                    col: None,
-                                });
+                                let lang = LanguageId::from_path(Some(&entry.full_path));
+                                ui.label(
+                                    RichText::new(format!("{indent} {}", lang.short_badge()))
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(lang.badge_color())),
+                                );
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(&entry.name)
+                                            .small()
+                                            .color(to_color(palette.text_primary)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(SidebarAction::OpenFile {
+                                        path: entry.full_path,
+                                        line: None,
+                                        col: None,
+                                    });
+                                }
                             }
-                        }
+                        });
                     }
                 });
 

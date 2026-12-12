@@ -88,6 +88,7 @@ pub struct LspServerSpec {
     pub language_id: &'static str,
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn default_server_for_language(lang: LanguageId) -> Option<LspServerSpec> {
     match lang {
         LanguageId::Rust => Some(LspServerSpec {
@@ -95,10 +96,15 @@ pub fn default_server_for_language(lang: LanguageId) -> Option<LspServerSpec> {
             args: Vec::new(),
             language_id: "rust",
         }),
-        LanguageId::TypeScript => Some(LspServerSpec {
+        LanguageId::TypeScript | LanguageId::Tsx => Some(LspServerSpec {
             program: "typescript-language-server".to_owned(),
             args: vec!["--stdio".to_owned()],
             language_id: "typescript",
+        }),
+        LanguageId::JavaScript | LanguageId::Jsx => Some(LspServerSpec {
+            program: "typescript-language-server".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "javascript",
         }),
         LanguageId::Python => Some(LspServerSpec {
             program: "pyright-langserver".to_owned(),
@@ -114,6 +120,116 @@ pub fn default_server_for_language(lang: LanguageId) -> Option<LspServerSpec> {
             program: "kotlin-language-server".to_owned(),
             args: Vec::new(),
             language_id: "kotlin",
+        }),
+        LanguageId::Go => Some(LspServerSpec {
+            program: "gopls".to_owned(),
+            args: Vec::new(),
+            language_id: "go",
+        }),
+        LanguageId::C | LanguageId::Cpp | LanguageId::ObjectiveC => Some(LspServerSpec {
+            program: "clangd".to_owned(),
+            args: Vec::new(),
+            language_id: "cpp",
+        }),
+        LanguageId::CSharp => Some(LspServerSpec {
+            program: "omnisharp".to_owned(),
+            args: vec!["--languageserver".to_owned()],
+            language_id: "csharp",
+        }),
+        LanguageId::Zig => Some(LspServerSpec {
+            program: "zls".to_owned(),
+            args: Vec::new(),
+            language_id: "zig",
+        }),
+        LanguageId::Swift => Some(LspServerSpec {
+            program: "sourcekit-lsp".to_owned(),
+            args: Vec::new(),
+            language_id: "swift",
+        }),
+        LanguageId::Dart => Some(LspServerSpec {
+            program: "dart".to_owned(),
+            args: vec!["language-server".to_owned(), "--protocol=lsp".to_owned()],
+            language_id: "dart",
+        }),
+        LanguageId::Php => Some(LspServerSpec {
+            program: "intelephense".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "php",
+        }),
+        LanguageId::Ruby => Some(LspServerSpec {
+            program: "solargraph".to_owned(),
+            args: vec!["stdio".to_owned()],
+            language_id: "ruby",
+        }),
+        LanguageId::Elixir => Some(LspServerSpec {
+            program: "elixir-ls".to_owned(),
+            args: Vec::new(),
+            language_id: "elixir",
+        }),
+        LanguageId::Lua => Some(LspServerSpec {
+            program: "lua-language-server".to_owned(),
+            args: Vec::new(),
+            language_id: "lua",
+        }),
+        LanguageId::Vue => Some(LspServerSpec {
+            program: "vue-language-server".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "vue",
+        }),
+        LanguageId::Svelte => Some(LspServerSpec {
+            program: "svelteserver".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "svelte",
+        }),
+        LanguageId::Html => Some(LspServerSpec {
+            program: "vscode-html-language-server".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "html",
+        }),
+        LanguageId::Css | LanguageId::Scss => Some(LspServerSpec {
+            program: "vscode-css-language-server".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "css",
+        }),
+        LanguageId::Json => Some(LspServerSpec {
+            program: "vscode-json-language-server".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "json",
+        }),
+        LanguageId::Yaml => Some(LspServerSpec {
+            program: "yaml-language-server".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "yaml",
+        }),
+        LanguageId::Toml => Some(LspServerSpec {
+            program: "taplo".to_owned(),
+            args: vec!["lsp".to_owned(), "stdio".to_owned()],
+            language_id: "toml",
+        }),
+        LanguageId::Shell => Some(LspServerSpec {
+            program: "bash-language-server".to_owned(),
+            args: vec!["start".to_owned()],
+            language_id: "shellscript",
+        }),
+        LanguageId::Terraform => Some(LspServerSpec {
+            program: "terraform-ls".to_owned(),
+            args: vec!["serve".to_owned()],
+            language_id: "terraform",
+        }),
+        LanguageId::Dockerfile => Some(LspServerSpec {
+            program: "docker-langserver".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            language_id: "dockerfile",
+        }),
+        LanguageId::Markdown => Some(LspServerSpec {
+            program: "marksman".to_owned(),
+            args: vec!["server".to_owned()],
+            language_id: "markdown",
+        }),
+        LanguageId::Nix => Some(LspServerSpec {
+            program: "nil".to_owned(),
+            args: Vec::new(),
+            language_id: "nix",
         }),
         _ => None,
     }
