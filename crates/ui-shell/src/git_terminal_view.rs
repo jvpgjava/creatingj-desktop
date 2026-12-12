@@ -1,14 +1,21 @@
 use crate::to_color;
-use creatingj_git_client::{GitSummary, diff_file, load_summary, stage_file, unstage_file};
+use creatingj_git_client::{
+    GitSummary, checkout_branch, commit, create_branch_from_current, diff_file, fetch,
+    load_summary, pull, push, stage_all, stage_file, unstage_file,
+};
 use creatingj_settings::ThemePalette;
 use creatingj_terminal::{TerminalOrigin, TerminalSession};
-use eframe::egui::{self, RichText, ScrollArea, TextEdit};
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct GitUiState {
     pub summary: Option<GitSummary>,
     pub last_error: Option<String>,
+    pub commit_message: String,
+    pub new_branch_name: String,
+    pub show_new_branch: bool,
+    pub show_history: bool,
 }
 
 impl GitUiState {
@@ -31,6 +38,7 @@ pub enum GitUiAction {
     Notice(String),
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn render_git_tab(
     ui: &mut egui::Ui,
     git_state: &mut GitUiState,
@@ -39,7 +47,7 @@ pub fn render_git_tab(
 ) -> Option<GitUiAction> {
     let Some(root) = workspace_root else {
         ui.label(
-            RichText::new("Abra um repositório Git para ver status e diffs.")
+            RichText::new("Abra um repositório Git (Ctrl+O) para versionamento e linhagem de branches.")
                 .small()
                 .color(to_color(palette.text_muted)),
         );
@@ -47,61 +55,325 @@ pub fn render_git_tab(
     };
 
     let mut action = None;
-    ui.horizontal(|ui| {
-        if let Some(summary) = &git_state.summary {
-            ui.label(
-                RichText::new(format!("Branch: {}", summary.branch))
-                    .strong()
-                    .small()
-                    .color(to_color(palette.accent)),
-            );
+    let mut refresh_needed = false;
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("↻").on_hover_text("Atualizar Git").clicked() {
+            refresh_needed = true;
         }
-        if ui.small_button("Atualizar").clicked() {
-            git_state.refresh(root);
+        if ui.small_button("+ Branch").on_hover_text("Criar nova branch registrando origem exata").clicked() {
+            git_state.show_new_branch = !git_state.show_new_branch;
+        }
+        if ui.small_button("Fetch").clicked() {
+            match fetch(root) {
+                Ok(_) => {
+                    refresh_needed = true;
+                    action = Some(GitUiAction::Notice("Git fetch concluído.".to_owned()));
+                }
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro fetch: {err}"))),
+            }
+        }
+        if ui.small_button("Pull").clicked() {
+            match pull(root) {
+                Ok(_) => {
+                    refresh_needed = true;
+                    action = Some(GitUiAction::Notice("Git pull concluído.".to_owned()));
+                }
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro pull: {err}"))),
+            }
+        }
+        if ui.small_button("Push").clicked() {
+            match push(root) {
+                Ok(_) => {
+                    refresh_needed = true;
+                    action = Some(GitUiAction::Notice("Git push concluído.".to_owned()));
+                }
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro push: {err}"))),
+            }
         }
     });
 
+    if git_state.show_new_branch {
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(to_color(palette.bg_elevated))
+            .stroke(Stroke::new(0.8, to_color(palette.accent)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Nova branch (origem salva automaticamente):")
+                        .small()
+                        .strong(),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut git_state.new_branch_name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("ex.: feat/meu-recurso"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.small_button("Criar & Trocar").clicked() {
+                        match create_branch_from_current(root, &git_state.new_branch_name) {
+                            Ok(origin) => {
+                                let parent = origin
+                                    .parent_branch
+                                    .as_deref()
+                                    .unwrap_or("HEAD");
+                                action = Some(GitUiAction::Notice(format!(
+                                    "Branch '{}' criada a partir de '{}'.",
+                                    origin.branch, parent
+                                )));
+                                git_state.new_branch_name.clear();
+                                git_state.show_new_branch = false;
+                                refresh_needed = true;
+                            }
+                            Err(err) => {
+                                action = Some(GitUiAction::Notice(format!("Erro branch: {err}")));
+                            }
+                        }
+                    }
+                    if ui.small_button("Cancelar").clicked() {
+                        git_state.show_new_branch = false;
+                    }
+                });
+            });
+    }
+
     if let Some(err) = &git_state.last_error {
         ui.label(RichText::new(err).small().color(to_color(palette.warning)));
-        return None;
+        if refresh_needed {
+            git_state.refresh(root);
+        }
+        return action;
     }
 
     let Some(summary) = git_state.summary.clone() else {
-        ui.label(
-            RichText::new("Clique em Atualizar para carregar o status Git.")
-                .small()
-                .color(to_color(palette.text_muted)),
-        );
-        return None;
+        if refresh_needed {
+            git_state.refresh(root);
+        }
+        return action;
     };
 
+    // Exclusive CreatingJ Branch Origin / Lineage Card
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(to_color(palette.bg_elevated).linear_multiply(0.7))
+        .stroke(Stroke::new(0.8, to_color(palette.accent_secondary)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("BRANCH:")
+                        .small()
+                        .strong()
+                        .color(to_color(palette.text_muted)),
+                );
+                let mut selected_branch = summary.branch.clone();
+                egui::ComboBox::from_id_salt("creatingj_git_branch_select")
+                    .selected_text(
+                        RichText::new(&selected_branch)
+                            .monospace()
+                            .small()
+                            .strong()
+                            .color(to_color(palette.accent)),
+                    )
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for b in &summary.branches {
+                            if ui.selectable_value(&mut selected_branch, b.clone(), b).clicked()
+                                && b != &summary.branch
+                            {
+                                match checkout_branch(root, b) {
+                                    Ok(()) => {
+                                        refresh_needed = true;
+                                        action = Some(GitUiAction::Notice(format!(
+                                            "Trocou para branch '{b}'."
+                                        )));
+                                    }
+                                    Err(err) => {
+                                        action = Some(GitUiAction::Notice(format!(
+                                            "Erro checkout: {err}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+            if let Some(parent) = &summary.origin.parent_branch {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Origem: {parent}  [{}]",
+                        summary.origin.source.label()
+                    ))
+                    .small()
+                    .strong()
+                    .color(to_color(palette.accent_secondary)),
+                );
+                let chain = summary.origin.lineage_chain.join(" → ");
+                ui.label(
+                    RichText::new(chain)
+                        .monospace()
+                        .small()
+                        .color(to_color(palette.text_primary)),
+                );
+                let base_tag = summary
+                    .origin
+                    .base_commit
+                    .as_deref()
+                    .map_or(String::new(), |sha| format!(" · base {sha}"));
+                ui.label(
+                    RichText::new(format!(
+                        "+{} à frente · -{} atrás{base_tag}",
+                        summary.origin.ahead, summary.origin.behind
+                    ))
+                    .small()
+                    .color(to_color(palette.text_muted)),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("Origem: {}", summary.origin.source.label()))
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+            }
+        });
+
+    // Commit box (IntelliJ style)
+    ui.add_space(6.0);
+    ui.add(
+        TextEdit::multiline(&mut git_state.commit_message)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .hint_text("Mensagem de commit..."),
+    );
+    ui.horizontal(|ui| {
+        if ui.small_button("Stage All").clicked() {
+            match stage_all(root) {
+                Ok(()) => refresh_needed = true,
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro stage all: {err}"))),
+            }
+        }
+        let can_commit = !git_state.commit_message.trim().is_empty();
+        if ui
+            .add_enabled(
+                can_commit,
+                egui::Button::new(
+                    RichText::new("Commit")
+                        .small()
+                        .strong()
+                        .color(to_color(palette.success)),
+                ),
+            )
+            .clicked()
+        {
+            match commit(root, &git_state.commit_message) {
+                Ok(_) => {
+                    git_state.commit_message.clear();
+                    refresh_needed = true;
+                    action = Some(GitUiAction::Notice("Commit criado com sucesso!".to_owned()));
+                }
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro commit: {err}"))),
+            }
+        }
+        ui.toggle_value(&mut git_state.show_history, "Log");
+    });
+
     ui.separator();
+
+    if git_state.show_history {
+        ui.label(
+            RichText::new("ÚLTIMOS COMMITS")
+                .small()
+                .strong()
+                .color(to_color(palette.text_muted)),
+        );
+        ScrollArea::vertical()
+            .id_salt("creatingj_git_log")
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for c in &summary.recent_commits {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&c.short_hash)
+                                .monospace()
+                                .small()
+                                .color(to_color(palette.accent)),
+                        );
+                        ui.label(
+                            RichText::new(&c.subject)
+                                .small()
+                                .color(to_color(palette.text_primary)),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!("{} · {}", c.author, c.date))
+                            .small()
+                            .color(to_color(palette.text_muted)),
+                    );
+                    ui.add_space(3.0);
+                }
+            });
+        ui.separator();
+    }
+
     if summary.files.is_empty() {
         ui.label(
             RichText::new("Working tree limpa.")
                 .small()
                 .color(to_color(palette.success)),
         );
-        return None;
-    }
-
-    let mut refresh_needed = false;
-    ScrollArea::vertical()
-        .id_salt("creatingj_git_files")
-        .show(ui, |ui| {
-            for item in &summary.files {
-                if let Some(row_action) =
-                    render_git_file_row(ui, root, item, palette, &mut refresh_needed)
-                {
-                    action = Some(row_action);
+    } else {
+        ScrollArea::vertical()
+            .id_salt("creatingj_git_files")
+            .show(ui, |ui| {
+                for item in &summary.files {
+                    if let Some(row_action) =
+                        render_git_file_row(ui, root, item, palette, &mut refresh_needed)
+                    {
+                        action = Some(row_action);
+                    }
                 }
-            }
-        });
+            });
+    }
 
     if refresh_needed {
         git_state.refresh(root);
     }
     action
+}
+
+pub fn render_colored_diff(ui: &mut egui::Ui, diff_text: &str, palette: ThemePalette) {
+    ScrollArea::vertical()
+        .id_salt("creatingj_output_scroll")
+        .show(ui, |ui| {
+            if diff_text.is_empty() {
+                ui.label(
+                    RichText::new("Logs redigidos e visualização colorida de Git Diff aparecerão aqui.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            }
+            for line in diff_text.lines() {
+                let color = if line.starts_with('+') && !line.starts_with("+++") {
+                    to_color(palette.success)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    to_color(palette.danger)
+                } else if line.starts_with("@@") {
+                    to_color(palette.accent_secondary)
+                } else if line.starts_with("diff ") || line.starts_with("index ") {
+                    to_color(palette.accent)
+                } else {
+                    to_color(palette.text_primary)
+                };
+                ui.label(RichText::new(line).monospace().small().color(color));
+            }
+        });
 }
 
 fn render_git_file_row(
@@ -226,7 +498,7 @@ pub fn render_terminal_tab(
                 let hint = if workspace_root.is_some() {
                     "Terminal isolado pronto (0% CPU em repouso até você executar um comando)."
                 } else {
-                    "Abra um workspace para executar comandos no terminal integrado."
+                    "Abra um workspace (Ctrl+O) para executar comandos no terminal integrado."
                 };
                 ui.label(
                     RichText::new(hint)

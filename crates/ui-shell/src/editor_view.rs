@@ -138,6 +138,7 @@ pub struct OpenTab {
     pub disk_stamp: Option<FileStamp>,
     pub external_conflict: bool,
     pub bookmarks: BTreeSet<usize>,
+    pub breakpoints: BTreeSet<usize>,
     pub markdown_preview: bool,
     highlight_cache: LineHighlightCache,
     outline_cache: OutlineCache,
@@ -158,6 +159,7 @@ impl OpenTab {
             disk_stamp,
             external_conflict: false,
             bookmarks: BTreeSet::new(),
+            breakpoints: BTreeSet::new(),
             markdown_preview: false,
             highlight_cache: LineHighlightCache::default(),
             outline_cache: OutlineCache::default(),
@@ -174,6 +176,16 @@ impl OpenTab {
         self.language = language;
         self.highlight_cache = LineHighlightCache::default();
         self.outline_cache = OutlineCache::default();
+    }
+
+    pub fn toggle_breakpoint_at(&mut self, line: usize) -> bool {
+        if self.breakpoints.contains(&line) {
+            self.breakpoints.remove(&line);
+            false
+        } else {
+            self.breakpoints.insert(line);
+            true
+        }
     }
 
     pub fn toggle_bookmark_at_cursor(&mut self) -> bool {
@@ -766,6 +778,15 @@ pub fn handle_editor_events(
                         }
                         Err(err) => notice = Some(format!("Erro ao salvar: {err}")),
                     },
+                    Key::F9 => {
+                        let line = tab.editor.cursor_point().line;
+                        let added = tab.toggle_breakpoint_at(line);
+                        notice = Some(if added {
+                            format!("Breakpoint adicionado na linha {}.", line + 1)
+                        } else {
+                            format!("Breakpoint removido da linha {}.", line + 1)
+                        });
+                    }
                     Key::F2 if cmd => {
                         let added = tab.toggle_bookmark_at_cursor();
                         notice = Some(if added {
@@ -868,6 +889,7 @@ pub fn paint_virtualized_rows(
     let language = tab.language;
     let mut clicked_point: Option<(Point, bool)> = None;
     let mut word_select_at: Option<(usize, usize)> = None;
+    let mut toggle_bp_line: Option<usize> = None;
 
     ScrollArea::both()
         .id_salt(("creatingj_editor_scroll", pane_id, active_idx))
@@ -916,6 +938,7 @@ pub fn paint_virtualized_rows(
                         gutter_width,
                         line.line_idx + 1,
                         line.is_cursor_line,
+                        tab.breakpoints.contains(&line.line_idx),
                         tab.bookmarks.contains(&line.line_idx),
                         line_diag.map(|d| d.severity),
                         &font_id,
@@ -1045,21 +1068,27 @@ pub fn paint_virtualized_rows(
                 } else if response.clicked()
                     && let Some(pos) = response.interact_pointer_pos()
                 {
-                    let rel_x = (pos.x - text_origin_x).max(0.0);
-                    let col = (rel_x / char_width.max(1.0)).round() as usize;
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    clicked_point = Some((
-                        Point {
-                            line: line.line_idx,
-                            col,
-                        },
-                        shift,
-                    ));
+                    if cfg.show_line_numbers && pos.x <= rect.min.x + gutter_width {
+                        toggle_bp_line = Some(line.line_idx);
+                    } else {
+                        let rel_x = (pos.x - text_origin_x).max(0.0);
+                        let col = (rel_x / char_width.max(1.0)).round() as usize;
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        clicked_point = Some((
+                            Point {
+                                line: line.line_idx,
+                                col,
+                            },
+                            shift,
+                        ));
+                    }
                 }
             }
         });
 
-    if let Some((line_idx, col)) = word_select_at {
+    if let Some(bp_line) = toggle_bp_line {
+        tab.toggle_breakpoint_at(bp_line);
+    } else if let Some((line_idx, col)) = word_select_at {
         select_word_at(&mut tab.editor, line_idx, col);
     } else if let Some((pt, extend)) = clicked_point {
         tab.editor.set_cursor_point(pt, extend);
@@ -1199,6 +1228,7 @@ fn paint_gutter(
     gutter_width: f32,
     line_number: usize,
     is_cursor_line: bool,
+    has_breakpoint: bool,
     has_bookmark: bool,
     diag_severity: Option<DiagnosticSeverity>,
     font_id: &FontId,
@@ -1214,16 +1244,22 @@ fn paint_gutter(
             to_color(palette.accent),
         );
     }
-    if let Some(sev) = diag_severity {
+    if has_breakpoint {
+        painter.circle_filled(
+            Pos2::new(rect.min.x + 10.0, rect.center().y),
+            4.5,
+            to_color(palette.danger),
+        );
+    } else if let Some(sev) = diag_severity {
         let dot_color = match sev {
             DiagnosticSeverity::Error => to_color(palette.danger),
             DiagnosticSeverity::Warning => to_color(palette.warning),
             _ => to_color(palette.accent_secondary),
         };
-        painter.circle_filled(Pos2::new(rect.min.x + 8.0, rect.center().y), 3.0, dot_color);
+        painter.circle_filled(Pos2::new(rect.min.x + 10.0, rect.center().y), 3.0, dot_color);
     } else if has_bookmark {
         painter.circle_filled(
-            Pos2::new(rect.min.x + 8.0, rect.center().y),
+            Pos2::new(rect.min.x + 10.0, rect.center().y),
             3.0,
             to_color(palette.accent_secondary),
         );

@@ -800,6 +800,8 @@ name = "creatingj-git-client"
 version = "0.1.0"
 dependencies = [
  "creatingj-workspace",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
