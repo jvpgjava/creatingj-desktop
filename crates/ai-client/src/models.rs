@@ -36,6 +36,25 @@ pub struct RefreshTokenRequest {
     pub refresh_token: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordLoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordLoginResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_at: String,
+    pub user_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenPairResponse {

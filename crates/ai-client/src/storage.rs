@@ -1,5 +1,5 @@
 use crate::AiClientError;
-use crate::models::TokenPairResponse;
+use crate::models::{PasswordLoginResponse, TokenPairResponse};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -29,6 +29,18 @@ impl StoredSession {
             user_id: pair.user_id,
             email: pair.email,
             roles: pair.roles,
+        }
+    }
+
+    pub fn from_password_login(resp: PasswordLoginResponse) -> Self {
+        Self {
+            access_token: resp.access_token,
+            refresh_token: String::new(),
+            access_token_expires_at: resp.expires_at,
+            refresh_token_expires_at: String::new(),
+            user_id: resp.user_id,
+            email: resp.email,
+            roles: resp.roles,
         }
     }
 }

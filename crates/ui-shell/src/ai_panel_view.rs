@@ -3,7 +3,9 @@ use crate::to_color;
 use creatingj_ai_client::models::{ConversationSummary, CurrentUser};
 use creatingj_ai_client::redact::redact_secrets;
 use creatingj_ai_client::storage::{CredentialStore, OsKeyringStore, StoredSession};
-use creatingj_ai_client::{CreatingJApiClient, login_via_pkce, restore_or_refresh_session};
+use creatingj_ai_client::{
+    CreatingJApiClient, login_via_password, login_via_pkce, restore_or_refresh_session,
+};
 use creatingj_settings::{PlatformSettings, ThemePalette};
 use creatingj_workspace::is_sensitive_relative_path;
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
@@ -53,6 +55,8 @@ pub struct AiPanelState {
     pub active_conversation_id: Option<String>,
     pub messages: Vec<ChatMessageItem>,
     pub prompt_input: String,
+    pub email_input: String,
+    pub password_input: String,
     pub include_editor_context: bool,
     pub busy_auth: bool,
     pub streaming: bool,
@@ -72,11 +76,13 @@ impl Default for AiPanelState {
             active_conversation_id: None,
             messages: Vec::new(),
             prompt_input: String::new(),
+            email_input: String::new(),
+            password_input: String::new(),
             include_editor_context: true,
             busy_auth: false,
             streaming: false,
             active_generation_id: None,
-            status_line: "Offline — entre via PKCE para usar a IA.".to_owned(),
+            status_line: "Offline — entre com email e senha ou PKCE.".to_owned(),
             error_line: None,
             cancel_flag: None,
             rx: None,
@@ -180,6 +186,45 @@ impl AiPanelState {
                 self.error_line = Some(redact_secrets(&msg));
             }
         }
+    }
+
+    pub fn trigger_password_login(&mut self, cfg: &PlatformSettings, ctx: egui::Context) {
+        let email = self.email_input.trim().to_owned();
+        let password = std::mem::take(&mut self.password_input);
+        if email.is_empty() || password.is_empty() {
+            self.error_line = Some("Informe email e senha para entrar.".to_owned());
+            return;
+        }
+        self.busy_auth = true;
+        self.error_line = None;
+        "Autenticando no servidor CreatingJ...".clone_into(&mut self.status_line);
+        let api_url = cfg.api_base_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let store = OsKeyringStore;
+            let result = CreatingJApiClient::new(&api_url).and_then(|api| {
+                let (session, user) = login_via_password(&api, &email, &password, &store)?;
+                let convs = api
+                    .list_conversations(&session.access_token)
+                    .map_or_else(|_| Vec::new(), |p| p.items);
+                Ok((session, user, convs))
+            });
+            match result {
+                Ok((session, user, conversations)) => {
+                    let _ = tx.send(AiWorkerEvent::AuthReady {
+                        session,
+                        user,
+                        conversations,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     pub fn trigger_login(&mut self, cfg: &PlatformSettings, ctx: egui::Context) {
@@ -577,19 +622,52 @@ fn render_ai_auth_bar(
             }
         } else {
             if ui
-                .add_enabled(!state.busy_auth, egui::Button::new("Entrar (PKCE)").small())
-                .clicked()
-            {
-                state.trigger_login(cfg, ui.ctx().clone());
-            }
-            if ui
                 .add_enabled(!state.busy_auth, egui::Button::new("Restaurar").small())
                 .clicked()
             {
                 state.trigger_restore(cfg, ui.ctx().clone());
             }
+            if ui
+                .add_enabled(!state.busy_auth, egui::Button::new("PKCE").small())
+                .clicked()
+            {
+                state.trigger_login(cfg, ui.ctx().clone());
+            }
         }
     });
+    ui.label(
+        RichText::new(format!("API: {}", cfg.api_base_url))
+            .small()
+            .monospace()
+            .color(to_color(palette.text_muted)),
+    );
+    if state.user.is_none() {
+        ui.add_space(4.0);
+        ui.add(
+            TextEdit::singleline(&mut state.email_input)
+                .desired_width(f32::INFINITY)
+                .hint_text("Email da conta CreatingJ"),
+        );
+        let pass_resp = ui.add(
+            TextEdit::singleline(&mut state.password_input)
+                .password(true)
+                .desired_width(f32::INFINITY)
+                .hint_text("Senha"),
+        );
+        let enter_pressed =
+            pass_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let submit_clicked = ui
+            .add_enabled(
+                !state.busy_auth
+                    && !state.email_input.trim().is_empty()
+                    && !state.password_input.is_empty(),
+                egui::Button::new("Entrar com Email e Senha").small(),
+            )
+            .clicked();
+        if submit_clicked || (enter_pressed && !state.busy_auth) {
+            state.trigger_password_login(cfg, ui.ctx().clone());
+        }
+    }
 }
 
 fn render_ai_conversations_bar(

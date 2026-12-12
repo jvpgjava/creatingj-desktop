@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     }
 
     let initial_path = args.first().map(PathBuf::from);
-    let settings = StudioSettings::default_workspace_layout();
+    let settings = load_user_settings();
     if let Err(err) = settings.validate() {
         eprintln!("Configuração inválida: {err}");
         return ExitCode::FAILURE;
@@ -62,6 +62,19 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn load_user_settings() -> StudioSettings {
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
+    if let Some(home_dir) = home {
+        let cfg_path = PathBuf::from(home_dir)
+            .join(".creatingj")
+            .join("studio-settings.json");
+        if let Ok(loaded) = StudioSettings::load_or_default(&cfg_path) {
+            return loaded;
+        }
+    }
+    StudioSettings::default_workspace_layout()
 }
 
 fn run_smoke_check() -> ExitCode {

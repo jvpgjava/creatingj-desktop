@@ -7,8 +7,9 @@ use creatingj_settings::validate_transport_url;
 use models::{
     AgentRunDetail, ConversationHistory, ConversationSummary, ConversationsPage,
     CreateAgentRunRequest, CreateConversationRequest, CurrentUser, DecisionRequest,
-    PkceTokenRequest, ProblemDetail, ProjectsPage, RefreshTokenRequest, RemoteTaskDetail,
-    RemoteTasksResponse, SendMessageRequest, SseGenerationEvent, TokenPairResponse,
+    PasswordLoginRequest, PasswordLoginResponse, PkceTokenRequest, ProblemDetail, ProjectsPage,
+    RefreshTokenRequest, RemoteTaskDetail, RemoteTasksResponse, SendMessageRequest,
+    SseGenerationEvent, TokenPairResponse,
 };
 use pkce::{CLIENT_ID, LoopbackCallbackServer, PkceChallenge, build_authorize_url};
 use serde::Serialize;
@@ -69,6 +70,21 @@ impl CreatingJApiClient {
         req: &PkceTokenRequest,
     ) -> Result<TokenPairResponse, AiClientError> {
         self.post_json("/api/v1/auth/pkce/token", None, req)
+    }
+
+    pub fn login_with_password(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<PasswordLoginResponse, AiClientError> {
+        self.post_json(
+            "/api/v1/auth/login",
+            None,
+            &PasswordLoginRequest {
+                email: email.trim().to_owned(),
+                password: password.to_owned(),
+            },
+        )
     }
 
     pub fn refresh_token(&self, refresh_token: &str) -> Result<TokenPairResponse, AiClientError> {
@@ -367,6 +383,19 @@ where
     Ok((session, user))
 }
 
+pub fn login_via_password(
+    api: &CreatingJApiClient,
+    email: &str,
+    password: &str,
+    store: &dyn CredentialStore,
+) -> Result<(StoredSession, CurrentUser), AiClientError> {
+    let resp = api.login_with_password(email, password)?;
+    let session = StoredSession::from_password_login(resp);
+    store.save(&session)?;
+    let user = api.me(&session.access_token)?;
+    Ok((session, user))
+}
+
 pub fn restore_or_refresh_session(
     api: &CreatingJApiClient,
     store: &dyn CredentialStore,
@@ -377,7 +406,9 @@ pub fn restore_or_refresh_session(
     match api.me(&session.access_token) {
         Ok(user) => Ok(Some((session, user))),
         Err(AiClientError::Api { status: 401, .. }) => {
-            if let Ok(rotated) = api.refresh_token(&session.refresh_token) {
+            if !session.refresh_token.is_empty()
+                && let Ok(rotated) = api.refresh_token(&session.refresh_token)
+            {
                 let updated = StoredSession::from_token_pair(rotated);
                 store.save(&updated)?;
                 let user = api.me(&updated.access_token)?;
