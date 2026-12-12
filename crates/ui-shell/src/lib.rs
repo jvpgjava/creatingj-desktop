@@ -1,6 +1,7 @@
 mod agent_panel_view;
 mod ai_panel_view;
 mod debug_view;
+mod design_system;
 mod editor_view;
 mod git_terminal_view;
 mod inline_ai_view;
@@ -27,6 +28,10 @@ use creatingj_text_buffer::Point;
 use creatingj_text_editor::TextEditor;
 use creatingj_workspace::LazyFileTree;
 use debug_view::{BreakpointItem, DebugPanelState, DebugUiAction, render_debug_tab};
+use design_system::{
+    RailIcon, apply_ide_theme, ds_action_card, ds_command_pill, ds_editor_tab, ds_kbd_chip,
+    ds_panel_tab, ds_rail_button, install_system_fonts,
+};
 use editor_view::{
     BreadcrumbAction, BufferFindState, OpenTab, SaveOutcome, handle_editor_events,
     paint_virtualized_rows, render_breadcrumb_bar, render_buffer_find_bar, render_conflict_banner,
@@ -138,6 +143,7 @@ pub struct StudioShellApp {
     mascot_texture: Option<TextureHandle>,
     frame_tracker: LatencyTracker,
     applied_theme: Option<ThemeKind>,
+    fonts_installed: bool,
 }
 
 impl StudioShellApp {
@@ -177,6 +183,7 @@ impl StudioShellApp {
             mascot_texture: None,
             frame_tracker: LatencyTracker::new(120),
             applied_theme: None,
+            fonts_installed: false,
         };
 
         if let Some(path) = initial_path {
@@ -657,35 +664,14 @@ impl StudioShellApp {
     }
 
     fn ensure_theme(&mut self, ctx: &egui::Context) {
+        if !self.fonts_installed {
+            install_system_fonts(ctx);
+            self.fonts_installed = true;
+        }
         if self.applied_theme == Some(self.settings.theme) {
             return;
         }
-        let palette = self.settings.theme.palette();
-        let mut visuals = if self.settings.theme.is_dark() {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-
-        visuals.panel_fill = to_color(palette.bg_panel);
-        visuals.window_fill = to_color(palette.bg_app);
-        visuals.extreme_bg_color = to_color(palette.bg_editor);
-        visuals.faint_bg_color = to_color(palette.bg_elevated);
-        visuals.window_corner_radius = CornerRadius::same(10);
-        visuals.widgets.noninteractive.bg_fill = to_color(palette.bg_panel);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, to_color(palette.border));
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, to_color(palette.text_primary));
-        visuals.widgets.inactive.bg_fill = to_color(palette.bg_elevated);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(0.5, to_color(palette.border));
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
-        visuals.widgets.hovered.bg_fill = to_color(palette.bg_elevated);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, to_color(palette.accent));
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
-        visuals.widgets.active.corner_radius = CornerRadius::same(5);
-        visuals.selection.bg_fill = to_color(palette.accent).linear_multiply(0.22);
-        visuals.selection.stroke = Stroke::new(1.0, to_color(palette.accent));
-
-        ctx.set_visuals(visuals);
+        apply_ide_theme(ctx, self.settings.theme);
         self.applied_theme = Some(self.settings.theme);
     }
 
@@ -1209,7 +1195,7 @@ impl StudioShellApp {
             .as_ref()
             .and_then(|t| t.root().file_name())
             .and_then(|n| n.to_str())
-            .map_or_else(|| "Selecionar Pasta...".to_owned(), ToOwned::to_owned);
+            .map_or_else(|| "Abrir pasta...".to_owned(), ToOwned::to_owned);
         let branch_pill = self.git_state.summary.as_ref().map(|s| {
             let short = if let Some(parent) = &s.origin.parent_branch {
                 format!("{} ← {parent}", s.branch)
@@ -1228,34 +1214,30 @@ impl StudioShellApp {
         let ctx = ui.ctx().clone();
 
         egui::Panel::top("creatingj_top_bar")
-            .exact_size(36.0)
+            .exact_size(38.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
                     .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::symmetric(8, 3)),
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(tex) = &self.mascot_texture {
                         ui.image((tex.id(), Vec2::splat(18.0)));
                     }
-                    ui.label(
-                        RichText::new("CreatingJ")
-                            .strong()
-                            .color(to_color(palette.text_primary)),
-                    );
-                    ui.label(RichText::new("›").color(to_color(palette.text_muted)));
                     if ui
-                        .small_button(
-                            RichText::new(workspace_label)
-                                .strong()
-                                .small()
-                                .color(to_color(palette.accent)),
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{workspace_label} ▾"))
+                                    .strong()
+                                    .color(to_color(palette.text_primary)),
+                            )
+                            .frame(false),
                         )
-                        .on_hover_text("Abrir seletor de pastas do PC (Ctrl+O)")
+                        .on_hover_text("Trocar pasta do projeto (Ctrl+O)")
                         .clicked()
                     {
                         self.spawn_folder_picker(ctx.clone());
@@ -1263,11 +1245,16 @@ impl StudioShellApp {
 
                     if let Some((pill, hover)) = branch_pill
                         && ui
-                            .small_button(
-                                RichText::new(pill)
-                                    .monospace()
-                                    .small()
-                                    .color(to_color(palette.accent_secondary)),
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(pill)
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(palette.accent)),
+                                )
+                                .fill(to_color(palette.bg_panel))
+                                .stroke(Stroke::new(0.5, to_color(palette.border)))
+                                .corner_radius(CornerRadius::same(5)),
                             )
                             .on_hover_text(hover)
                             .clicked()
@@ -1278,10 +1265,10 @@ impl StudioShellApp {
 
                     if let Some(fw) = self.workspace_frameworks.first() {
                         Frame::new()
-                            .fill(to_color(palette.bg_elevated))
+                            .fill(to_color(palette.bg_panel))
                             .stroke(Stroke::new(0.5, to_color(palette.border)))
                             .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(5, 1))
+                            .inner_margin(Margin::symmetric(6, 1))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(fw.display_name())
@@ -1291,126 +1278,144 @@ impl StudioShellApp {
                             });
                     }
 
-                    ui.separator();
-                    if !self.debug_state.configs.is_empty() {
-                        let current_cfg = self
-                            .debug_state
-                            .active_config()
-                            .map_or("Alvo", |c| c.name.as_str())
-                            .to_owned();
-                        egui::ComboBox::from_id_salt("creatingj_run_cfg_top")
-                            .selected_text(RichText::new(current_cfg).small())
-                            .width(135.0)
-                            .show_ui(ui, |ui| {
-                                for (i, cfg) in self.debug_state.configs.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut self.debug_state.selected_config,
-                                        i,
-                                        &cfg.name,
-                                    );
-                                }
-                            });
-                    }
-                    if ui
-                        .small_button(
-                            RichText::new("▶ Run")
-                                .small()
-                                .strong()
-                                .color(to_color(palette.success)),
-                        )
-                        .on_hover_text("Executar projeto no Terminal")
-                        .clicked()
+                    ui.add_space(6.0);
+                    let search_w = (ui.available_width() - 330.0).clamp(160.0, 320.0);
+                    if ds_command_pill(
+                        ui,
+                        "Buscar arquivos ou comandos...",
+                        "Ctrl+P",
+                        search_w,
+                        palette,
+                    )
+                    .clicked()
                     {
-                        self.start_active_run(ctx.clone());
-                    }
-                    if ui
-                        .small_button(
-                            RichText::new("● Debug")
-                                .small()
-                                .strong()
-                                .color(to_color(palette.danger)),
-                        )
-                        .on_hover_text("Iniciar modo Debug (F5)")
-                        .clicked()
-                    {
-                        self.start_active_debug(ctx.clone());
+                        self.palette_state
+                            .open(ModalKind::QuickOpen, &self.settings);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         if ui
-                            .small_button("Config")
-                            .on_hover_text("Configurações (Ctrl+,)")
-                            .clicked()
-                        {
-                            self.palette_state.open(ModalKind::Settings, &self.settings);
-                        }
-                        if ui
-                            .small_button(self.settings.theme.short_label())
-                            .on_hover_text("Alternar tema CreatingJ")
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.settings.theme.short_label())
+                                        .small()
+                                        .color(to_color(palette.text_muted)),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Alternar tema (Obsidian / Midnight / Daylight)")
                             .clicked()
                         {
                             self.settings.theme = self.settings.theme.toggled();
                         }
+
                         if ui
-                            .small_button("Cmd")
-                            .on_hover_text("Paleta de Comandos (Ctrl+Shift+P)")
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(match self.settings.layout_mode {
+                                        WorkspaceLayoutMode::Editor => "Modo Editor",
+                                        WorkspaceLayoutMode::Agent => "Modo Agente",
+                                    })
+                                    .small()
+                                    .color(to_color(palette.text_primary)),
+                                )
+                                .fill(to_color(palette.bg_panel))
+                                .stroke(Stroke::new(0.5, to_color(palette.border)))
+                                .corner_radius(CornerRadius::same(5)),
+                            )
+                            .on_hover_text("Alternar layout Editor / Agente")
                             .clicked()
                         {
-                            self.palette_state
-                                .open(ModalKind::CommandPalette, &self.settings);
+                            let next = match self.settings.layout_mode {
+                                WorkspaceLayoutMode::Editor => WorkspaceLayoutMode::Agent,
+                                WorkspaceLayoutMode::Agent => WorkspaceLayoutMode::Editor,
+                            };
+                            self.apply_layout_mode(next);
                         }
+
                         ui.separator();
+
                         if ui
-                            .selectable_label(
-                                self.settings.layout_mode == WorkspaceLayoutMode::Agent,
-                                "Agente",
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("● Debug")
+                                        .small()
+                                        .color(to_color(palette.danger)),
+                                )
+                                .fill(to_color(palette.bg_panel))
+                                .stroke(Stroke::new(0.5, to_color(palette.border)))
+                                .corner_radius(CornerRadius::same(5)),
                             )
+                            .on_hover_text("Iniciar modo Debug (F5)")
                             .clicked()
                         {
-                            self.apply_layout_mode(WorkspaceLayoutMode::Agent);
+                            self.start_active_debug(ctx.clone());
                         }
                         if ui
-                            .selectable_label(
-                                self.settings.layout_mode == WorkspaceLayoutMode::Editor,
-                                "Editor",
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("▶ Run")
+                                        .small()
+                                        .color(to_color(palette.success)),
+                                )
+                                .fill(to_color(palette.bg_panel))
+                                .stroke(Stroke::new(0.5, to_color(palette.border)))
+                                .corner_radius(CornerRadius::same(5)),
                             )
+                            .on_hover_text("Executar projeto no Terminal")
                             .clicked()
                         {
-                            self.apply_layout_mode(WorkspaceLayoutMode::Editor);
+                            self.start_active_run(ctx.clone());
+                        }
+                        if !self.debug_state.configs.is_empty() {
+                            let current_cfg = self
+                                .debug_state
+                                .active_config()
+                                .map_or("Alvo", |c| c.name.as_str())
+                                .to_owned();
+                            egui::ComboBox::from_id_salt("creatingj_run_cfg_top")
+                                .selected_text(RichText::new(current_cfg).small())
+                                .width(118.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, cfg) in self.debug_state.configs.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut self.debug_state.selected_config,
+                                            i,
+                                            &cfg.name,
+                                        );
+                                    }
+                                });
                         }
                     });
                 });
             });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_tool_rail(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
         let ctx = ui.ctx().clone();
         egui::Panel::left("creatingj_tool_rail")
-            .exact_size(44.0)
+            .exact_size(46.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
                     .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::symmetric(3, 6)),
+                    .inner_margin(Margin::symmetric(5, 8)),
             )
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for (tab, label, tip) in [
-                        (SidebarTab::Explorer, "Arq", "Arquivos (Ctrl+B)"),
-                        (SidebarTab::Outline, "Out", "Outline de Símbolos (Ctrl+Shift+O)"),
-                        (SidebarTab::Search, "Bus", "Busca Global no Projeto"),
-                        (SidebarTab::Git, "Git", "Git, Commits e Origem de Branch"),
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (tab, icon, tip) in [
+                        (SidebarTab::Explorer, RailIcon::Explorer, "Explorador de Arquivos (Ctrl+B)"),
+                        (SidebarTab::Outline, RailIcon::Outline, "Outline de Símbolos (Ctrl+Shift+O)"),
+                        (SidebarTab::Search, RailIcon::Search, "Busca & Substituição Global (Ctrl+Shift+H)"),
+                        (SidebarTab::Git, RailIcon::Git, "Git, Commits & Linhagem de Branch"),
                     ] {
                         let active = self.settings.show_sidebar && self.sidebar_tab == tab;
-                        if ui
-                            .selectable_label(active, RichText::new(label).small().monospace())
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
+                        if ds_rail_button(ui, icon, active, tip, palette).clicked() {
                             if active {
                                 self.settings.show_sidebar = false;
                             } else {
@@ -1420,14 +1425,20 @@ impl StudioShellApp {
                         }
                     }
 
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
 
                     let dbg_active =
                         self.settings.show_bottom_panel && self.bottom_tab == BottomTab::Debug;
-                    if ui
-                        .selectable_label(dbg_active, RichText::new("Dbg").small().monospace())
-                        .on_hover_text("Modo Debug & Breakpoints (F5 / F9)")
-                        .clicked()
+                    if ds_rail_button(
+                        ui,
+                        RailIcon::Debug,
+                        dbg_active,
+                        "Modo Debug & Breakpoints (F5 / F9)",
+                        palette,
+                    )
+                    .clicked()
                     {
                         if dbg_active {
                             self.settings.show_bottom_panel = false;
@@ -1439,10 +1450,14 @@ impl StudioShellApp {
 
                     let trm_active =
                         self.settings.show_bottom_panel && self.bottom_tab == BottomTab::Terminal;
-                    if ui
-                        .selectable_label(trm_active, RichText::new("Trm").small().monospace())
-                        .on_hover_text("Terminal Integrado (Ctrl+J)")
-                        .clicked()
+                    if ds_rail_button(
+                        ui,
+                        RailIcon::Terminal,
+                        trm_active,
+                        "Terminal Integrado (Ctrl+J)",
+                        palette,
+                    )
+                    .clicked()
                     {
                         if trm_active {
                             self.settings.show_bottom_panel = false;
@@ -1452,33 +1467,56 @@ impl StudioShellApp {
                         }
                     }
 
-                    if ui
-                        .selectable_label(
-                            self.settings.show_ai_panel,
-                            RichText::new("IA").small().monospace(),
-                        )
-                        .on_hover_text("Assistente IA & Agente (Ctrl+L)")
-                        .clicked()
+                    if ds_rail_button(
+                        ui,
+                        RailIcon::Ai,
+                        self.settings.show_ai_panel,
+                        "CreatingJ IA, Agente & Memórias (Ctrl+L)",
+                        palette,
+                    )
+                    .clicked()
                     {
                         self.settings.show_ai_panel = !self.settings.show_ai_panel;
                     }
 
-                    if ui
-                        .small_button(RichText::new("Tsk").small().monospace())
-                        .on_hover_text("Executar Tarefas do Projeto (Ctrl+Shift+B)")
-                        .clicked()
+                    if ds_rail_button(
+                        ui,
+                        RailIcon::Tasks,
+                        false,
+                        "Tasks do Projeto (Ctrl+Shift+B)",
+                        palette,
+                    )
+                    .clicked()
                     {
                         self.palette_state
                             .open(ModalKind::TasksRunner, &self.settings);
                     }
 
-                    if ui
-                        .small_button(RichText::new("Dir").small().monospace())
-                        .on_hover_text("Abrir Pasta do PC (Ctrl+O)")
-                        .clicked()
+                    if ds_rail_button(
+                        ui,
+                        RailIcon::FolderOpen,
+                        false,
+                        "Abrir Pasta do Computador (Ctrl+O)",
+                        palette,
+                    )
+                    .clicked()
                     {
                         self.spawn_folder_picker(ctx);
                     }
+
+                    ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                        if ds_rail_button(
+                            ui,
+                            RailIcon::Settings,
+                            self.palette_state.kind == ModalKind::Settings,
+                            "Configurações (Ctrl+,)",
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.palette_state.open(ModalKind::Settings, &self.settings);
+                        }
+                    });
                 });
             });
     }
@@ -1679,10 +1717,17 @@ impl StudioShellApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Explorer, "Arquivos");
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Outline, "Outline");
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Search, "Busca");
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Git, "Git");
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in [
+                        (SidebarTab::Explorer, "Arquivos"),
+                        (SidebarTab::Outline, "Outline"),
+                        (SidebarTab::Search, "Busca"),
+                        (SidebarTab::Git, "Git"),
+                    ] {
+                        if ds_panel_tab(ui, self.sidebar_tab == tab, label, palette).clicked() {
+                            self.sidebar_tab = tab;
+                        }
+                    }
                 });
                 ui.separator();
 
@@ -1832,10 +1877,17 @@ impl StudioShellApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Chat, "Chat IA");
-                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Agent, "Agente");
-                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Memories, "Memórias");
-                    ui.selectable_value(&mut self.right_tab, RightPanelTab::RemoteTasks, "Tarefas");
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in [
+                        (RightPanelTab::Chat, "Chat IA"),
+                        (RightPanelTab::Agent, "Agente"),
+                        (RightPanelTab::Memories, "Memórias"),
+                        (RightPanelTab::RemoteTasks, "Tarefas"),
+                    ] {
+                        if ds_panel_tab(ui, self.right_tab == tab, label, palette).clicked() {
+                            self.right_tab = tab;
+                        }
+                    }
                 });
                 ui.separator();
 
@@ -1910,10 +1962,17 @@ impl StudioShellApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Terminal, "Terminal");
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Debug, "Debug");
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Problems, "Problemas");
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Output, "Diff / Saída");
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in [
+                        (BottomTab::Terminal, "Terminal"),
+                        (BottomTab::Debug, "Debug"),
+                        (BottomTab::Problems, "Problemas"),
+                        (BottomTab::Output, "Diff / Saída"),
+                    ] {
+                        if ds_panel_tab(ui, self.bottom_tab == tab, label, palette).clicked() {
+                            self.bottom_tab = tab;
+                        }
+                    }
                 });
                 ui.separator();
                 match self.bottom_tab {
@@ -2283,152 +2342,163 @@ impl StudioShellApp {
             .id_salt("creatingj_welcome_scroll")
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
+                    ui.add_space(42.0);
                     if let Some(tex) = &self.mascot_texture {
-                        ui.image((tex.id(), Vec2::splat(80.0)));
-                        ui.add_space(8.0);
+                        ui.image((tex.id(), Vec2::splat(56.0)));
+                        ui.add_space(10.0);
                     }
                     ui.label(
                         RichText::new("CreatingJ Studio")
-                            .font(FontId::proportional(22.0))
+                            .font(FontId::proportional(21.0))
                             .strong()
                             .color(to_color(palette.text_primary)),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(TAGLINE)
-                            .font(FontId::proportional(13.0))
-                            .color(to_color(palette.accent)),
+                            .font(FontId::proportional(12.5))
+                            .color(to_color(palette.text_muted)),
                     );
-                    ui.add_space(16.0);
+                    ui.add_space(24.0);
 
-                    Frame::new()
-                        .fill(to_color(palette.bg_panel))
-                        .stroke(Stroke::new(1.0, to_color(palette.border)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(16))
-                        .show(ui, |ui| {
-                            ui.set_width(480.0);
-                            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .button(
-                                            RichText::new("Abrir Pasta... (Ctrl+O)")
-                                                .strong()
-                                                .color(to_color(palette.accent)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.spawn_folder_picker(ctx.clone());
-                                    }
-                                    if ui.button("Abrir Arquivo...").clicked() {
-                                        self.spawn_file_picker(ctx.clone());
-                                    }
-                                    if ui.button("Novo Buffer (Ctrl+N)").clicked() {
-                                        self.open_new_scratch_editor();
-                                    }
-                                    if ui.button("Comandos").clicked() {
-                                        self.palette_state
-                                            .open(ModalKind::CommandPalette, &self.settings);
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Dica: arraste qualquer pasta ou arquivo do Explorer para esta janela.",
-                                    )
-                                    .small()
-                                    .color(to_color(palette.text_muted)),
-                                );
-
-                                if !self.settings.recent_workspaces.is_empty() {
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("PROJETOS RECENTES")
-                                            .small()
-                                            .strong()
-                                            .color(to_color(palette.accent_secondary)),
-                                    );
-                                    ui.add_space(4.0);
-                                    for recent in &self.settings.recent_workspaces {
-                                        let pb = PathBuf::from(recent);
-                                        let name = pb
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(recent.as_str())
-                                            .to_owned();
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    false,
-                                                    RichText::new(name)
-                                                        .strong()
-                                                        .small()
-                                                        .color(to_color(palette.text_primary)),
-                                                )
-                                                .clicked()
-                                            {
-                                                open_recent = Some(pb);
-                                            }
-                                            ui.label(
-                                                RichText::new(recent)
-                                                    .small()
-                                                    .monospace()
-                                                    .color(to_color(palette.text_muted)),
-                                            );
-                                        });
-                                    }
+                    let container_w = 540.0;
+                    ui.allocate_ui(Vec2::new(container_w, 0.0), |ui| {
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            let card_w = (container_w - 20.0) / 3.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if ds_action_card(
+                                    ui,
+                                    RailIcon::FolderOpen,
+                                    "Abrir Pasta",
+                                    "Selecionar projeto no PC",
+                                    "Ctrl+O",
+                                    card_w,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.spawn_folder_picker(ctx.clone());
                                 }
+                                if ds_action_card(
+                                    ui,
+                                    RailIcon::Explorer,
+                                    "Abrir Arquivo",
+                                    "Editar arquivo isolado",
+                                    "",
+                                    card_w,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.spawn_file_picker(ctx.clone());
+                                }
+                                if ds_action_card(
+                                    ui,
+                                    RailIcon::Ai,
+                                    "Novo Buffer",
+                                    "Criar código com IA",
+                                    "Ctrl+N",
+                                    card_w,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.open_new_scratch_editor();
+                                }
+                            });
 
-                                ui.add_space(10.0);
-                                ui.separator();
-                                ui.add_space(6.0);
+                            if !self.settings.recent_workspaces.is_empty() {
+                                ui.add_space(22.0);
                                 ui.label(
-                                    RichText::new(
-                                        "ATALHOS · 57 linguagens · 32 frameworks · Tasks · 0% CPU idle",
-                                    )
-                                    .small()
-                                    .strong()
-                                    .color(to_color(palette.accent_secondary)),
+                                    RichText::new("RECENTES")
+                                        .font(FontId::proportional(10.5))
+                                        .strong()
+                                        .color(to_color(palette.text_muted)),
                                 );
                                 ui.add_space(6.0);
-                                egui::Grid::new("creatingj_welcome_shortcuts")
-                                    .num_columns(2)
-                                    .spacing([18.0, 4.0])
+                                Frame::new()
+                                    .fill(to_color(palette.bg_panel))
+                                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        for (key, desc) in [
-                                            ("Ctrl+O", "Abrir pasta do projeto (seletor nativo)"),
-                                            ("Ctrl+P / Ctrl+E", "Quick Open (:linha) / Abas abertas"),
-                                            ("Ctrl+Shift+P", "Paleta de Comandos completa"),
-                                            ("Ctrl+Shift+B", "Executar Tasks (Cargo, Maven, npm, Make)"),
-                                            ("Ctrl+Shift+O", "Outline de símbolos do arquivo"),
-                                            ("Ctrl+F / Ctrl+H", "Buscar / Buscar e Substituir no arquivo"),
-                                            ("Ctrl+Shift+H", "Buscar e Substituir Global no workspace"),
-                                            ("Ctrl+K", "Inline IA (editar trecho com preview)"),
-                                            ("Ctrl+D / Alt+Click", "Multi-Cursor real (Ctrl+Shift+L todas)"),
-                                            ("Ctrl+Shift+[ / ]", "Code Folding (recolher / expandir bloco)"),
-                                            ("Ctrl+Space / F12", "Autocomplete LSP / Ir para Definição"),
-                                            ("Ctrl+/  ·  Alt+↑↓", "Comentar linha  ·  Mover linha"),
-                                            ("Ctrl+\\  ·  Ctrl+,", "Split View  ·  Configurações"),
-                                        ] {
-                                            ui.label(
-                                                RichText::new(key)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(to_color(palette.accent)),
-                                            );
-                                            ui.label(
-                                                RichText::new(desc)
-                                                    .small()
-                                                    .color(to_color(palette.text_muted)),
-                                            );
-                                            ui.end_row();
+                                        ui.set_min_width(container_w - 22.0);
+                                        for recent in self.settings.recent_workspaces.iter().take(6)
+                                        {
+                                            let pb = PathBuf::from(recent);
+                                            let name = pb
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(recent.as_str())
+                                                .to_owned();
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(name)
+                                                                .strong()
+                                                                .color(to_color(
+                                                                    palette.text_primary,
+                                                                )),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_recent = Some(pb);
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(recent)
+                                                                .small()
+                                                                .monospace()
+                                                                .color(to_color(
+                                                                    palette.text_muted,
+                                                                )),
+                                                        );
+                                                    },
+                                                );
+                                            });
                                         }
                                     });
-                            });
+                            }
+
+                            ui.add_space(22.0);
+                            ui.label(
+                                RichText::new("ATALHOS ESSENCIAIS")
+                                    .font(FontId::proportional(10.5))
+                                    .strong()
+                                    .color(to_color(palette.text_muted)),
+                            );
+                            ui.add_space(6.0);
+                            egui::Grid::new("creatingj_welcome_shortcuts")
+                                .num_columns(2)
+                                .spacing([16.0, 5.0])
+                                .show(ui, |ui| {
+                                    for (key, desc) in [
+                                        ("Ctrl+P", "Ir para arquivo (:linha)"),
+                                        ("Ctrl+Shift+P", "Paleta de Comandos"),
+                                        ("Ctrl+K", "Edição Inline com IA"),
+                                        ("Ctrl+Shift+H", "Buscar e Substituir Global"),
+                                        ("Ctrl+D / Alt+Click", "Multi-Cursor real"),
+                                        ("Ctrl+Shift+[ / ]", "Code Folding"),
+                                        ("Ctrl+Space / F12", "Autocomplete LSP / Definição"),
+                                        ("F5 / F9", "Debug / Breakpoint"),
+                                    ] {
+                                        ds_kbd_chip(ui, key, palette);
+                                        ui.label(
+                                            RichText::new(desc)
+                                                .small()
+                                                .color(to_color(palette.text_muted)),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
                         });
+                    });
                 });
             });
 
@@ -2443,76 +2513,34 @@ impl StudioShellApp {
 
         Frame::new()
             .fill(to_color(palette.bg_app))
-            .stroke(Stroke::new(0.5, to_color(palette.border)))
-            .inner_margin(Margin::symmetric(6, 3))
+            .stroke(Stroke::new(1.0, to_color(palette.border)))
+            .inner_margin(Margin::same(0))
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("creatingj_tab_bar")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             for (idx, tab) in self.tabs.iter().enumerate() {
                                 let is_active = self.active_tab == Some(idx);
                                 let is_secondary =
                                     self.split_enabled && self.secondary_tab == Some(idx);
-                                let bg = if is_active {
-                                    to_color(palette.bg_editor)
-                                } else {
-                                    to_color(palette.bg_app)
-                                };
-                                let border = if is_active {
-                                    Stroke::new(1.0, to_color(palette.accent))
-                                } else if is_secondary {
-                                    Stroke::new(1.0, to_color(palette.accent_secondary))
-                                } else {
-                                    Stroke::new(0.5, to_color(palette.border))
-                                };
-                                Frame::new()
-                                    .fill(bg)
-                                    .stroke(border)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            ui.label(
-                                                RichText::new(tab.language.short_badge())
-                                                    .monospace()
-                                                    .small()
-                                                    .strong()
-                                                    .color(to_color(tab.language.badge_color())),
-                                            );
-                                            let title = if tab.editor.is_dirty() {
-                                                format!("{} ●", tab.editor.title())
-                                            } else {
-                                                tab.editor.title()
-                                            };
-                                            let text_color = if is_active {
-                                                to_color(palette.text_primary)
-                                            } else {
-                                                to_color(palette.text_muted)
-                                            };
-                                            let resp = ui.selectable_label(
-                                                false,
-                                                RichText::new(title).small().color(text_color),
-                                            );
-                                            if resp.clicked() {
-                                                self.active_tab = Some(idx);
-                                            } else if resp.middle_clicked() {
-                                                to_close = Some(idx);
-                                            }
-                                            if ui
-                                                .small_button(
-                                                    RichText::new("×")
-                                                        .small()
-                                                        .color(to_color(palette.text_muted)),
-                                                )
-                                                .clicked()
-                                            {
-                                                to_close = Some(idx);
-                                            }
-                                        });
-                                    });
+                                let (clicked, closed) = ds_editor_tab(
+                                    ui,
+                                    &tab.editor.title(),
+                                    tab.language.short_badge(),
+                                    to_color(tab.language.badge_color()),
+                                    tab.editor.is_dirty(),
+                                    is_active,
+                                    is_secondary,
+                                    palette,
+                                );
+                                if clicked {
+                                    self.active_tab = Some(idx);
+                                }
+                                if closed {
+                                    to_close = Some(idx);
+                                }
                             }
                         });
                     });

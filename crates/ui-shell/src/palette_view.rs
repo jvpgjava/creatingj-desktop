@@ -1,9 +1,10 @@
+use crate::design_system::{ds_kbd_chip, ds_modal_frame};
 use crate::tasks_view::WorkspaceTask;
 use crate::to_color;
 use creatingj_search::quick_find_files;
 use creatingj_settings::{StudioSettings, ThemeKind, ThemePalette, WorkspaceLayoutMode};
 use creatingj_syntax::{LanguageId, OutlineSymbol};
-use eframe::egui::{self, Align, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Frame, Key, Layout, RichText};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -434,11 +435,7 @@ pub fn render_active_modal(
 }
 
 fn modal_frame(palette: ThemePalette) -> Frame {
-    Frame::new()
-        .fill(to_color(palette.bg_panel))
-        .stroke(Stroke::new(1.0, to_color(palette.accent)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+    ds_modal_frame(palette)
 }
 
 fn handle_list_nav(ui: &egui::Ui, selected: &mut usize, count: usize) -> bool {
@@ -655,12 +652,7 @@ fn render_command_palette(
                             }
                             if !cmd.shortcut.is_empty() {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(cmd.shortcut)
-                                            .monospace()
-                                            .small()
-                                            .color(to_color(palette.text_muted)),
-                                    );
+                                    ds_kbd_chip(ui, cmd.shortcut, palette);
                                 });
                             }
                         });

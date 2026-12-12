@@ -137,9 +137,9 @@ pub fn render_inline_ai_bar(
     let mut action = None;
 
     Frame::new()
-        .fill(to_color(palette.bg_elevated))
-        .stroke(Stroke::new(1.0, to_color(palette.accent)))
-        .corner_radius(CornerRadius::same(6))
+        .fill(to_color(palette.bg_panel))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -354,7 +354,7 @@ pub fn render_lsp_popup(
         .frame(
             Frame::new()
                 .fill(to_color(palette.bg_panel))
-                .stroke(Stroke::new(1.0, to_color(palette.accent_secondary)))
+                .stroke(Stroke::new(1.0, to_color(palette.border)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10)),
         )
