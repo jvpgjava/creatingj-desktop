@@ -133,7 +133,12 @@ fn default_wrap_guide() -> Option<usize> {
     Some(100)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EditorSettings {
     pub font_size: f32,
     pub tab_size: usize,
@@ -142,6 +147,10 @@ pub struct EditorSettings {
     pub low_power_reactive: bool,
     #[serde(default = "default_wrap_guide")]
     pub wrap_guide_column: Option<usize>,
+    #[serde(default = "default_true")]
+    pub show_minimap: bool,
+    #[serde(default = "default_true")]
+    pub show_inline_blame: bool,
 }
 
 impl Default for EditorSettings {
@@ -153,6 +162,8 @@ impl Default for EditorSettings {
             show_line_numbers: true,
             low_power_reactive: true,
             wrap_guide_column: default_wrap_guide(),
+            show_minimap: true,
+            show_inline_blame: true,
         }
     }
 }
@@ -244,6 +255,56 @@ pub fn default_settings_path() -> Option<PathBuf> {
         PathBuf::from(home)
             .join(".creatingj")
             .join("studio-settings.json"),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OpenFileSession {
+    pub path: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StudioSession {
+    pub last_workspace: Option<String>,
+    #[serde(default)]
+    pub open_files: Vec<OpenFileSession>,
+    pub active_tab: Option<usize>,
+}
+
+impl StudioSession {
+    pub fn load_default() -> Self {
+        let Some(path) = default_session_path() else {
+            return Self::default();
+        };
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_default(&self) -> Result<(), SettingsError> {
+        let Some(path) = default_session_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, payload)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+pub fn default_session_path() -> Option<PathBuf> {
+    let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".creatingj")
+            .join("studio-session.json"),
     )
 }
 

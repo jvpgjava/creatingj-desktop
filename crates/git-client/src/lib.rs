@@ -1,6 +1,6 @@
 use creatingj_workspace::safe_resolve;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -480,6 +480,282 @@ pub fn diff_file(root: &Path, relative_path: &Path, staged: bool) -> Result<Stri
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    pub author: String,
+    pub short_hash: String,
+    pub date: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSideKind {
+    Context,
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideBySideRow {
+    pub left_line: Option<usize>,
+    pub left_text: String,
+    pub right_line: Option<usize>,
+    pub right_text: String,
+    pub kind: DiffSideKind,
+}
+
+pub fn file_line_changes(root: &Path, relative_path: &Path) -> HashMap<usize, LineChangeKind> {
+    let mut map = HashMap::new();
+    if validate_repo_rel_path(root, relative_path).is_err() {
+        return map;
+    }
+    let rel = relative_path.to_string_lossy().replace('\\', "/");
+    let Ok(diff) = run_git(root, &["diff", "-U0", "HEAD", "--", &rel]) else {
+        return map;
+    };
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ")
+            && let Some(hunk) = rest.split(" @@").next()
+        {
+            parse_hunk_changes(hunk, &mut map);
+        }
+    }
+    map
+}
+
+fn parse_hunk_changes(hunk: &str, out: &mut HashMap<usize, LineChangeKind>) {
+    let mut parts = hunk.split_whitespace();
+    let Some(old_part) = parts.next().and_then(|s| s.strip_prefix('-')) else {
+        return;
+    };
+    let Some(new_part) = parts.next().and_then(|s| s.strip_prefix('+')) else {
+        return;
+    };
+    let (_, old_count) = parse_range(old_part);
+    let (new_start, new_count) = parse_range(new_part);
+    if new_count == 0 {
+        let idx = new_start.saturating_sub(1);
+        out.insert(idx, LineChangeKind::Deleted);
+        return;
+    }
+    let kind = if old_count == 0 {
+        LineChangeKind::Added
+    } else {
+        LineChangeKind::Modified
+    };
+    let start_idx = new_start.saturating_sub(1);
+    for i in start_idx..start_idx.saturating_add(new_count) {
+        out.insert(i, kind);
+    }
+}
+
+fn parse_range(spec: &str) -> (usize, usize) {
+    if let Some((a, b)) = spec.split_once(',') {
+        (
+            a.parse::<usize>().unwrap_or(1),
+            b.parse::<usize>().unwrap_or(1),
+        )
+    } else {
+        (spec.parse::<usize>().unwrap_or(1), 1)
+    }
+}
+
+pub fn blame_file(root: &Path, relative_path: &Path) -> HashMap<usize, BlameLine> {
+    let mut out = HashMap::new();
+    if validate_repo_rel_path(root, relative_path).is_err() {
+        return out;
+    }
+    let rel = relative_path.to_string_lossy().replace('\\', "/");
+    let Ok(raw) = run_git(root, &["blame", "--line-porcelain", "--", &rel]) else {
+        return out;
+    };
+    let mut current_line_idx: Option<usize> = None;
+    let mut current_hash = String::new();
+    let mut author = String::new();
+    let mut date = String::new();
+    let mut summary = String::new();
+
+    for line in raw.lines() {
+        if line.starts_with('\t') {
+            if let Some(idx) = current_line_idx.take() {
+                out.insert(
+                    idx,
+                    BlameLine {
+                        author: std::mem::take(&mut author),
+                        short_hash: current_hash.chars().take(7).collect(),
+                        date: std::mem::take(&mut date),
+                        summary: std::mem::take(&mut summary),
+                    },
+                );
+            }
+            continue;
+        }
+        if current_line_idx.is_none() {
+            let mut parts = line.split_whitespace();
+            if let (Some(sha), Some(_orig), Some(final_line)) =
+                (parts.next(), parts.next(), parts.next())
+                && sha.len() >= 32
+                && let Ok(ln) = final_line.parse::<usize>()
+            {
+                sha.clone_into(&mut current_hash);
+                current_line_idx = Some(ln.saturating_sub(1));
+                author.clear();
+                date.clear();
+                summary.clear();
+            }
+        } else if let Some(v) = line.strip_prefix("author ") {
+            v.trim().clone_into(&mut author);
+        } else if let Some(v) = line.strip_prefix("author-time ") {
+            date = format_relative_unix(v.trim().parse::<u64>().unwrap_or(0));
+        } else if let Some(v) = line.strip_prefix("summary ") {
+            v.trim().clone_into(&mut summary);
+        }
+    }
+    out
+}
+
+fn format_relative_unix(ts: u64) -> String {
+    if ts == 0 {
+        return String::new();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(ts, |d| d.as_secs());
+    let diff = now.saturating_sub(ts);
+    if diff < 3_600 {
+        format!("há {}m", (diff / 60).max(1))
+    } else if diff < 86_400 {
+        format!("há {}h", diff / 3_600)
+    } else if diff < 2_592_000 {
+        format!("há {}d", diff / 86_400)
+    } else {
+        format!("há {} meses", (diff / 2_592_000).max(1))
+    }
+}
+
+pub fn staged_diff_for_commit(root: &Path, max_bytes: usize) -> Result<String, GitError> {
+    let mut raw = run_git(root, &["diff", "--cached", "--stat", "-p"])?;
+    if raw.trim().is_empty() {
+        raw = run_git(root, &["diff", "--stat", "-p"])?;
+    }
+    if raw.len() <= max_bytes {
+        Ok(raw)
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(format!("{}\n[diff truncado]", &raw[..end]))
+    }
+}
+
+pub fn diff_against_branch(root: &Path, parent_branch: &str) -> Result<String, GitError> {
+    let range = format!("{parent_branch}...HEAD");
+    let raw = run_git(root, &["diff", "--stat", "-p", &range])?;
+    if raw.len() <= MAX_DIFF_BYTES {
+        Ok(raw)
+    } else {
+        let mut end = MAX_DIFF_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(format!("{}\n\n[diff truncado em 256 KB]", &raw[..end]))
+    }
+}
+
+pub fn side_by_side_file_diff(
+    root: &Path,
+    relative_path: &Path,
+    base_ref: &str,
+) -> Result<Vec<SideBySideRow>, GitError> {
+    validate_repo_rel_path(root, relative_path)?;
+    let rel = relative_path.to_string_lossy().replace('\\', "/");
+    let diff = run_git(root, &["diff", "-U3", base_ref, "--", &rel])?;
+    Ok(parse_unified_to_side_by_side(&diff))
+}
+
+fn parse_unified_to_side_by_side(diff: &str) -> Vec<SideBySideRow> {
+    let mut rows = Vec::new();
+    let mut old_ln = 0usize;
+    let mut new_ln = 0usize;
+    let mut pending_removed: Vec<(usize, String)> = Vec::new();
+    let mut pending_added: Vec<(usize, String)> = Vec::new();
+
+    let flush_pending = |rows: &mut Vec<SideBySideRow>,
+                         removed: &mut Vec<(usize, String)>,
+                         added: &mut Vec<(usize, String)>| {
+        let max_len = removed.len().max(added.len());
+        for i in 0..max_len {
+            let l = removed.get(i);
+            let r = added.get(i);
+            let kind = match (l, r) {
+                (Some(_), Some(_)) => DiffSideKind::Changed,
+                (Some(_), None) => DiffSideKind::Removed,
+                (None, Some(_)) => DiffSideKind::Added,
+                (None, None) => DiffSideKind::Context,
+            };
+            rows.push(SideBySideRow {
+                left_line: l.map(|(n, _)| *n),
+                left_text: l.map_or_else(String::new, |(_, t)| t.clone()),
+                right_line: r.map(|(n, _)| *n),
+                right_text: r.map_or_else(String::new, |(_, t)| t.clone()),
+                kind,
+            });
+        }
+        removed.clear();
+        added.clear();
+    };
+
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ")
+            && let Some(hunk) = rest.split(" @@").next()
+        {
+            flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
+            let mut parts = hunk.split_whitespace();
+            if let Some(o) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                old_ln = parse_range(o).0;
+            }
+            if let Some(n) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                new_ln = parse_range(n).0;
+            }
+            continue;
+        }
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ")
+            || line.starts_with("index ")
+        {
+            continue;
+        }
+        if let Some(removed) = line.strip_prefix('-') {
+            pending_removed.push((old_ln, removed.to_owned()));
+            old_ln += 1;
+        } else if let Some(added) = line.strip_prefix('+') {
+            pending_added.push((new_ln, added.to_owned()));
+            new_ln += 1;
+        } else if let Some(ctx) = line.strip_prefix(' ') {
+            flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
+            rows.push(SideBySideRow {
+                left_line: Some(old_ln),
+                left_text: ctx.to_owned(),
+                right_line: Some(new_ln),
+                right_text: ctx.to_owned(),
+                kind: DiffSideKind::Context,
+            });
+            old_ln += 1;
+            new_ln += 1;
+        }
+    }
+    flush_pending(&mut rows, &mut pending_removed, &mut pending_added);
+    rows
+}
+
 pub fn stage_file(root: &Path, relative_path: &Path) -> Result<(), GitError> {
     validate_repo_rel_path(root, relative_path)?;
     let rel = relative_path.to_string_lossy().replace('\\', "/");
@@ -612,6 +888,32 @@ mod tests {
             summary.origin.lineage_chain,
             vec!["main", "feat/auth", "fix/auth-token", "ext/experiment"]
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn computes_git_gutter_changes_blame_and_side_by_side_diff() {
+        let root = init_temp_repo("gutter");
+        fs::write(root.join("app.rs"), "fn a() {}\nfn b() {}\n").expect("write");
+        stage_all(&root).expect("stage");
+        commit(&root, "initial app").expect("commit");
+
+        fs::write(root.join("app.rs"), "fn a() {}\nfn b_mod() {}\nfn c() {}\n").expect("edit");
+
+        let changes = file_line_changes(&root, Path::new("app.rs"));
+        assert_eq!(changes.get(&1), Some(&LineChangeKind::Modified));
+        assert_eq!(changes.get(&2), Some(&LineChangeKind::Modified));
+
+        let blame = blame_file(&root, Path::new("app.rs"));
+        assert_eq!(
+            blame.get(&0).map(|b| b.author.as_str()),
+            Some("CreatingJ Test")
+        );
+
+        let rows = side_by_side_file_diff(&root, Path::new("app.rs"), "HEAD").expect("sbs diff");
+        assert!(rows.iter().any(|r| r.kind == DiffSideKind::Changed));
+        assert!(rows.iter().any(|r| r.kind == DiffSideKind::Added));
 
         let _ = fs::remove_dir_all(&root);
     }

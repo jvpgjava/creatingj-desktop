@@ -252,3 +252,68 @@ pub struct RemoteTaskDetail {
     #[serde(default)]
     pub approvals: Vec<ToolApprovalDto>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMemoryDto {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub content: String,
+    pub source: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMemoriesResponse {
+    #[serde(default)]
+    pub items: Vec<UserMemoryDto>,
+    #[serde(default)]
+    pub enabled_count: i32,
+    #[serde(default)]
+    pub max_allowed: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateUserMemoryRequest {
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub content: String,
+    pub source: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserMemoryRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportUserMemoriesRequest {
+    pub source: String,
+    pub default_category: String,
+    pub raw_text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportUserMemoriesResponse {
+    pub imported_count: i32,
+    pub skipped_duplicate_count: i32,
+    pub skipped_unsafe_count: i32,
+    pub skipped_limit_count: i32,
+}

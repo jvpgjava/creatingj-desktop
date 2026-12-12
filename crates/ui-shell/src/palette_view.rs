@@ -36,6 +36,16 @@ pub enum PaletteAction {
     NextTab,
     ToggleFindBar,
     ToggleReplaceBar,
+    OpenInlineAi,
+    OpenGlobalReplace,
+    LspComplete,
+    LspHover,
+    LspGotoDefinition,
+    FoldAtCursor,
+    UnfoldAtCursor,
+    SelectAllOccurrences,
+    ToggleMinimap,
+    ToggleInlineBlame,
     ToggleSplitView,
     ToggleMarkdownPreview,
     ToggleLineEnding,
@@ -137,6 +147,66 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Aba: Próxima Aba",
         shortcut: "Ctrl+Tab",
         action: || PaletteAction::NextTab,
+    },
+    PaletteCommand {
+        id: "ai:inline-edit",
+        label: "IA: Edição Inline no Trecho Selecionado",
+        shortcut: "Ctrl+K",
+        action: || PaletteAction::OpenInlineAi,
+    },
+    PaletteCommand {
+        id: "search:global-replace",
+        label: "Busca: Buscar e Substituir no Workspace",
+        shortcut: "Ctrl+Shift+H",
+        action: || PaletteAction::OpenGlobalReplace,
+    },
+    PaletteCommand {
+        id: "editor:select-all-occ",
+        label: "Editor: Multi-Cursor em Todas as Ocorrências",
+        shortcut: "Ctrl+Shift+L",
+        action: || PaletteAction::SelectAllOccurrences,
+    },
+    PaletteCommand {
+        id: "editor:fold",
+        label: "Editor: Recolher Bloco de Código (Fold)",
+        shortcut: "Ctrl+Shift+[",
+        action: || PaletteAction::FoldAtCursor,
+    },
+    PaletteCommand {
+        id: "editor:unfold",
+        label: "Editor: Expandir Bloco de Código (Unfold)",
+        shortcut: "Ctrl+Shift+]",
+        action: || PaletteAction::UnfoldAtCursor,
+    },
+    PaletteCommand {
+        id: "lsp:complete",
+        label: "LSP: Autocomplete no Cursor",
+        shortcut: "Ctrl+Space",
+        action: || PaletteAction::LspComplete,
+    },
+    PaletteCommand {
+        id: "lsp:hover",
+        label: "LSP: Documentação / Hover no Cursor",
+        shortcut: "Ctrl+I",
+        action: || PaletteAction::LspHover,
+    },
+    PaletteCommand {
+        id: "lsp:definition",
+        label: "LSP: Ir para Definição",
+        shortcut: "F12",
+        action: || PaletteAction::LspGotoDefinition,
+    },
+    PaletteCommand {
+        id: "editor:minimap",
+        label: "Editor: Alternar Minimapa",
+        shortcut: "",
+        action: || PaletteAction::ToggleMinimap,
+    },
+    PaletteCommand {
+        id: "editor:blame",
+        label: "Git: Alternar Inline Git Blame",
+        shortcut: "",
+        action: || PaletteAction::ToggleInlineBlame,
     },
     PaletteCommand {
         id: "editor:find",
@@ -1009,6 +1079,7 @@ fn render_go_to_line(
     action
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_settings_modal(
     ctx: &egui::Context,
     state: &mut PaletteState,
@@ -1062,6 +1133,10 @@ fn render_settings_modal(
                 ui.selectable_value(&mut settings.editor.wrap_guide_column, Some(80), "80");
                 ui.selectable_value(&mut settings.editor.wrap_guide_column, Some(100), "100");
                 ui.selectable_value(&mut settings.editor.wrap_guide_column, Some(120), "120");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.editor.show_minimap, "Mostrar Minimapa");
+                ui.checkbox(&mut settings.editor.show_inline_blame, "Git Blame inline");
             });
             ui.separator();
 

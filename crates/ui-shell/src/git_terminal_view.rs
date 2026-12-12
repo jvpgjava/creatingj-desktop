@@ -1,12 +1,18 @@
 use crate::to_color;
+use creatingj_ai_client::CreatingJApiClient;
+use creatingj_ai_client::redact::redact_secrets;
+use creatingj_ai_client::storage::StoredSession;
 use creatingj_git_client::{
-    GitSummary, checkout_branch, commit, create_branch_from_current, diff_file, fetch,
-    load_summary, pull, push, stage_all, stage_file, unstage_file,
+    GitSummary, SideBySideRow, checkout_branch, commit, create_branch_from_current,
+    diff_against_branch, diff_file, fetch, load_summary, pull, push, side_by_side_file_diff,
+    stage_all, stage_file, staged_diff_for_commit, unstage_file,
 };
-use creatingj_settings::ThemePalette;
+use creatingj_settings::{PlatformSettings, ThemePalette};
 use creatingj_terminal::{TerminalOrigin, TerminalSession};
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 #[derive(Default)]
 pub struct GitUiState {
@@ -16,6 +22,8 @@ pub struct GitUiState {
     pub new_branch_name: String,
     pub show_new_branch: bool,
     pub show_history: bool,
+    pub ai_commit_busy: bool,
+    ai_commit_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl GitUiState {
@@ -31,10 +39,81 @@ impl GitUiState {
             }
         }
     }
+
+    pub fn poll_ai_commit(&mut self) -> Option<String> {
+        let rx = self.ai_commit_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.ai_commit_rx = None;
+                self.ai_commit_busy = false;
+                self.commit_message = msg;
+                Some("Mensagem de commit gerada com IA!".to_owned())
+            }
+            Ok(Err(err)) => {
+                self.ai_commit_rx = None;
+                self.ai_commit_busy = false;
+                Some(format!("Erro ao gerar commit com IA: {err}"))
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ai_commit_rx = None;
+                self.ai_commit_busy = false;
+                None
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    pub fn trigger_ai_commit_message(
+        &mut self,
+        root: &Path,
+        cfg: &PlatformSettings,
+        session: &StoredSession,
+        ctx: egui::Context,
+    ) {
+        if self.ai_commit_busy {
+            return;
+        }
+        let Ok(diff) = staged_diff_for_commit(root, 10_000) else {
+            return;
+        };
+        if diff.trim().is_empty() {
+            return;
+        }
+        self.ai_commit_busy = true;
+        let safe_diff = redact_secrets(&diff);
+        let api_url = cfg.api_base_url.clone();
+        let token = session.access_token.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ai_commit_rx = Some(rx);
+
+        thread::spawn(move || {
+            let prompt = format!(
+                "Gere UMA única linha curta de mensagem de commit no padrão Conventional Commits em português do Brasil para o diff abaixo. \
+                 Responda SOMENTE com a linha de commit, sem aspas nem explicações.\n\n```diff\n{safe_diff}\n```"
+            );
+            let res = CreatingJApiClient::new(&api_url)
+                .and_then(|api| api.ask_one_shot(&token, "Commit IA", &prompt))
+                .map(|raw| {
+                    raw.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with("```"))
+                        .unwrap_or("")
+                        .trim_matches('`')
+                        .to_owned()
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
 }
 
 pub enum GitUiAction {
     ShowDiff(String),
+    ShowSideBySideDiff {
+        title: String,
+        rows: Vec<SideBySideRow>,
+    },
     Notice(String),
 }
 
@@ -43,6 +122,8 @@ pub fn render_git_tab(
     ui: &mut egui::Ui,
     git_state: &mut GitUiState,
     workspace_root: Option<&Path>,
+    ai_session: Option<&StoredSession>,
+    platform_cfg: &PlatformSettings,
     palette: ThemePalette,
 ) -> Option<GitUiAction> {
     let Some(root) = workspace_root else {
@@ -234,6 +315,25 @@ pub fn render_git_tab(
                     .small()
                     .color(to_color(palette.text_muted)),
                 );
+                if ui
+                    .small_button(format!("Diff vs {parent}"))
+                    .on_hover_text("Compara todas as alterações da branch atual contra sua branch de origem")
+                    .clicked()
+                {
+                    match diff_against_branch(root, parent) {
+                        Ok(diff) => {
+                            let text = if diff.trim().is_empty() {
+                                format!("(Sem diferenças entre '{}' e '{parent}')", summary.branch)
+                            } else {
+                                diff
+                            };
+                            action = Some(GitUiAction::ShowDiff(text));
+                        }
+                        Err(err) => {
+                            action = Some(GitUiAction::Notice(format!("Erro diff origem: {err}")));
+                        }
+                    }
+                }
             } else {
                 ui.label(
                     RichText::new(format!("Origem: {}", summary.origin.source.label()))
@@ -279,6 +379,25 @@ pub fn render_git_tab(
                 }
                 Err(err) => action = Some(GitUiAction::Notice(format!("Erro commit: {err}"))),
             }
+        }
+        if let Some(sess) = ai_session
+            && ui
+                .add_enabled(
+                    !git_state.ai_commit_busy,
+                    egui::Button::new(
+                        RichText::new(if git_state.ai_commit_busy {
+                            "Gerando..."
+                        } else {
+                            "IA Msg"
+                        })
+                        .small()
+                        .color(to_color(palette.accent)),
+                    ),
+                )
+                .on_hover_text("Gerar mensagem de commit via CreatingJ IA")
+                .clicked()
+        {
+            git_state.trigger_ai_commit_message(root, platform_cfg, sess, ui.ctx().clone());
         }
         ui.toggle_value(&mut git_state.show_history, "Log");
     });
@@ -425,6 +544,21 @@ fn render_git_file_row(
                     action = Some(GitUiAction::ShowDiff(text));
                 }
                 Err(err) => action = Some(GitUiAction::Notice(format!("Erro diff: {err}"))),
+            }
+        }
+        if ui
+            .small_button("Lado a Lado")
+            .on_hover_text("Abrir Diff Side-by-Side (Antes | Depois)")
+            .clicked()
+        {
+            match side_by_side_file_diff(root, &item.relative_path, "HEAD") {
+                Ok(rows) => {
+                    action = Some(GitUiAction::ShowSideBySideDiff {
+                        title: rel_str.clone(),
+                        rows,
+                    });
+                }
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro diff side-by-side: {err}"))),
             }
         }
     });

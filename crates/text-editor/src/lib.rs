@@ -36,6 +36,7 @@ pub struct TextEditor {
     buffer: TextBuffer,
     file_path: Option<PathBuf>,
     selection: Selection,
+    extra_selections: Vec<Selection>,
     preferred_col: Option<usize>,
 }
 
@@ -51,6 +52,7 @@ impl TextEditor {
             buffer: TextBuffer::new(),
             file_path: None,
             selection: Selection::caret(0),
+            extra_selections: Vec::new(),
             preferred_col: None,
         }
     }
@@ -60,6 +62,7 @@ impl TextEditor {
             buffer: TextBuffer::from_raw_text(text),
             file_path,
             selection: Selection::caret(0),
+            extra_selections: Vec::new(),
             preferred_col: None,
         }
     }
@@ -70,6 +73,7 @@ impl TextEditor {
             buffer,
             file_path: Some(path),
             selection: Selection::caret(0),
+            extra_selections: Vec::new(),
             preferred_col: None,
         })
     }
@@ -106,6 +110,145 @@ impl TextEditor {
 
     pub fn selection(&self) -> Selection {
         self.selection
+    }
+
+    pub fn extra_selections(&self) -> &[Selection] {
+        &self.extra_selections
+    }
+
+    pub fn has_multi_cursor(&self) -> bool {
+        !self.extra_selections.is_empty()
+    }
+
+    pub fn clear_extra_cursors(&mut self) {
+        self.extra_selections.clear();
+    }
+
+    pub fn add_cursor_at_point(&mut self, point: Point) {
+        let pos = self.buffer.point_to_char(point).min(self.buffer.len_chars());
+        let sel = Selection::caret(pos);
+        if sel != self.selection && !self.extra_selections.contains(&sel) && self.extra_selections.len() < 64 {
+            self.extra_selections.push(sel);
+        }
+    }
+
+    pub fn add_next_occurrence(&mut self) -> usize {
+        if self.selection.is_empty() {
+            let _ = self.select_current_word_or_next();
+            return 1;
+        }
+        let needle = self.selected_text();
+        if needle.is_empty() {
+            return 1;
+        }
+        let full = self.buffer.to_lf_string();
+        let last_end = self
+            .extra_selections
+            .iter()
+            .map(|s| s.range().end)
+            .max()
+            .unwrap_or(self.selection.range().end)
+            .max(self.selection.range().end);
+        let after_byte = char_index_to_byte(&full, last_end);
+        let found_byte = full[after_byte..]
+            .find(&needle)
+            .map(|rel| after_byte + rel)
+            .or_else(|| full[..after_byte].find(&needle));
+        if let Some(byte_pos) = found_byte {
+            let char_start = full[..byte_pos].chars().count();
+            let char_end = char_start + needle.chars().count();
+            let next = Selection {
+                anchor: char_start,
+                head: char_end,
+            };
+            if next != self.selection
+                && !self.extra_selections.contains(&next)
+                && self.extra_selections.len() < 64
+            {
+                self.extra_selections.push(next);
+            }
+        }
+        1 + self.extra_selections.len()
+    }
+
+    pub fn select_all_occurrences(&mut self) -> usize {
+        if self.selection.is_empty() && !self.select_current_word_or_next() {
+            return 0;
+        }
+        let needle = self.selected_text();
+        if needle.is_empty() {
+            return 0;
+        }
+        let full = self.buffer.to_lf_string();
+        self.extra_selections.clear();
+        let mut byte_off = 0;
+        while let Some(rel) = full[byte_off..].find(&needle) {
+            let abs = byte_off + rel;
+            let c_start = full[..abs].chars().count();
+            let c_end = c_start + needle.chars().count();
+            let cand = Selection {
+                anchor: c_start,
+                head: c_end,
+            };
+            if cand != self.selection && self.extra_selections.len() < 64 {
+                self.extra_selections.push(cand);
+            }
+            byte_off = abs + needle.len().max(1);
+        }
+        1 + self.extra_selections.len()
+    }
+
+    pub fn find_fold_end_line(&self, start_line: usize) -> Option<usize> {
+        let total = self.buffer.len_lines();
+        if start_line + 1 >= total {
+            return None;
+        }
+        let line = self.buffer.line_text_without_newline(start_line);
+        let trimmed = line.trim_end();
+        if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[') {
+            let (open, close) = if trimmed.ends_with('{') {
+                ('{', '}')
+            } else if trimmed.ends_with('(') {
+                ('(', ')')
+            } else {
+                ('[', ']')
+            };
+            let mut depth = 0i32;
+            for ln in start_line..total.min(start_line + 400) {
+                let text = self.buffer.line_text_without_newline(ln);
+                for ch in text.chars() {
+                    if ch == open {
+                        depth += 1;
+                    } else if ch == close {
+                        depth -= 1;
+                        if depth == 0 && ln > start_line {
+                            return Some(ln);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if trimmed.ends_with(':') {
+            let base_indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let mut end_line = start_line;
+            for ln in (start_line + 1)..total.min(start_line + 250) {
+                let text = self.buffer.line_text_without_newline(ln);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let ind = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                if ind > base_indent {
+                    end_line = ln;
+                } else {
+                    break;
+                }
+            }
+            if end_line > start_line {
+                return Some(end_line);
+            }
+        }
+        None
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -164,10 +307,45 @@ impl TextEditor {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        if let Ok(new_pos) = self.buffer.replace(self.selection.range(), text) {
-            self.selection = Selection::caret(new_pos);
-            self.preferred_col = None;
+        if self.extra_selections.is_empty() {
+            if let Ok(new_pos) = self.buffer.replace(self.selection.range(), text) {
+                self.selection = Selection::caret(new_pos);
+                self.preferred_col = None;
+            }
+            return;
         }
+        let mut all: Vec<(bool, Selection)> = Vec::with_capacity(1 + self.extra_selections.len());
+        all.push((true, self.selection));
+        for &s in &self.extra_selections {
+            all.push((false, s));
+        }
+        all.sort_by_key(|(_, s)| s.range().start);
+        let text_len = text.chars().count();
+        let mut updated = Vec::with_capacity(all.len());
+        let mut delta: isize = 0;
+        for (is_primary, sel) in all {
+            let r = sel.range();
+            let adj_start = r.start.saturating_add_signed(delta);
+            let adj_end = r.end.saturating_add_signed(delta);
+            let removed_len = adj_end.saturating_sub(adj_start);
+            if let Ok(new_pos) = self
+                .buffer
+                .replace(TextRange::normalized(adj_start, adj_end), text)
+            {
+                delta += isize::try_from(text_len).unwrap_or(0)
+                    - isize::try_from(removed_len).unwrap_or(0);
+                updated.push((is_primary, Selection::caret(new_pos)));
+            }
+        }
+        self.extra_selections.clear();
+        for (is_primary, sel) in updated {
+            if is_primary {
+                self.selection = sel;
+            } else {
+                self.extra_selections.push(sel);
+            }
+        }
+        self.preferred_col = None;
     }
 
     pub fn insert_newline_with_indent(&mut self, tab_size: usize, insert_spaces: bool) {
@@ -554,6 +732,46 @@ impl TextEditor {
     }
 
     pub fn backspace(&mut self) {
+        if !self.extra_selections.is_empty() {
+            let mut all: Vec<(bool, Selection)> =
+                Vec::with_capacity(1 + self.extra_selections.len());
+            all.push((true, self.selection));
+            for &s in &self.extra_selections {
+                all.push((false, s));
+            }
+            all.sort_by_key(|(_, s)| s.range().start);
+            let mut delta: isize = 0;
+            let mut updated = Vec::with_capacity(all.len());
+            for (is_primary, sel) in all {
+                let r = sel.range();
+                let start = r.start.saturating_add_signed(delta);
+                let end = r.end.saturating_add_signed(delta);
+                let (del_start, del_end) = if start == end {
+                    if start == 0 {
+                        updated.push((is_primary, Selection::caret(0)));
+                        continue;
+                    }
+                    (start - 1, start)
+                } else {
+                    (start, end)
+                };
+                let removed = del_end.saturating_sub(del_start);
+                if let Ok(pos) = self.buffer.delete(TextRange::normalized(del_start, del_end)) {
+                    delta -= isize::try_from(removed).unwrap_or(0);
+                    updated.push((is_primary, Selection::caret(pos)));
+                }
+            }
+            self.extra_selections.clear();
+            for (is_primary, sel) in updated {
+                if is_primary {
+                    self.selection = sel;
+                } else {
+                    self.extra_selections.push(sel);
+                }
+            }
+            self.preferred_col = None;
+            return;
+        }
         if !self.selection.is_empty() {
             if let Ok(pos) = self.buffer.delete(self.selection.range()) {
                 self.selection = Selection::caret(pos);
@@ -769,6 +987,19 @@ mod tests {
         let pair = editor.matching_bracket_pair().expect("should match braces");
         assert_eq!(pair.0, Point { line: 0, col: 7 });
         assert_eq!(pair.1, Point { line: 4, col: 0 });
+    }
+
+    #[test]
+    fn supports_real_multi_cursor_editing_and_code_folding() {
+        let mut editor = TextEditor::from_text("fn f() {\n    let foo = 1;\n    let bar = foo + foo;\n}", None);
+        editor.set_cursor_point(Point { line: 1, col: 9 }, false);
+        assert_eq!(editor.select_all_occurrences(), 3);
+        editor.insert_text("val");
+        assert_eq!(
+            editor.buffer().to_lf_string(),
+            "fn f() {\n    let val = 1;\n    let bar = val + val;\n}"
+        );
+        assert_eq!(editor.find_fold_end_line(0), Some(3));
     }
 
     #[test]

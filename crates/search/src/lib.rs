@@ -240,6 +240,84 @@ fn scan_file(
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplaceReport {
+    pub files_modified: usize,
+    pub occurrences_replaced: usize,
+}
+
+pub fn replace_in_workspace(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> ReplaceReport {
+    if query.is_empty() {
+        return ReplaceReport::default();
+    }
+    let search = search_workspace(
+        root,
+        query,
+        &SearchOptions {
+            case_sensitive,
+            max_matches: 2_000,
+            max_files_scanned: 5_000,
+        },
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut report = ReplaceReport::default();
+
+    for m in search.matches {
+        if !seen.insert(m.full_path.clone()) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&m.full_path) else {
+            continue;
+        };
+        let (next, count) = replace_text_occurrences(&content, query, replacement, case_sensitive);
+        if count > 0 && fs::write(&m.full_path, next).is_ok() {
+            report.files_modified += 1;
+            report.occurrences_replaced += count;
+        }
+    }
+    report
+}
+
+fn replace_text_occurrences(
+    input: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
+    if case_sensitive {
+        let count = input.matches(query).count();
+        return (input.replace(query, replacement), count);
+    }
+    let lower_input = input.to_ascii_lowercase();
+    let lower_query = query.to_ascii_lowercase();
+    if lower_query.is_empty() {
+        return (input.to_owned(), 0);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while let Some(rel) = lower_input[cursor..].find(&lower_query) {
+        let abs = cursor + rel;
+        if let Some(prefix) = input.get(cursor..abs) {
+            out.push_str(prefix);
+            out.push_str(replacement);
+            count += 1;
+            cursor = abs + query.len();
+        } else {
+            break;
+        }
+    }
+    if let Some(tail) = input.get(cursor..) {
+        out.push_str(tail);
+    }
+    (out, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

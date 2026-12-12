@@ -1,5 +1,7 @@
 use crate::to_color;
-use creatingj_search::{SearchOptions, SearchReport, quick_find_files, search_workspace};
+use creatingj_search::{
+    SearchOptions, SearchReport, quick_find_files, replace_in_workspace, search_workspace,
+};
 use creatingj_settings::ThemePalette;
 use creatingj_syntax::LanguageId;
 use creatingj_workspace::{LazyFileTree, safe_resolve};
@@ -37,6 +39,9 @@ pub struct ExplorerCrudState {
 #[derive(Default)]
 pub struct SearchState {
     pub query: String,
+    pub replace_with: String,
+    pub case_sensitive: bool,
+    pub show_replace: bool,
     pub report: Option<SearchReport>,
     pub running: bool,
     pending_rx: Option<Receiver<SearchReport>>,
@@ -65,7 +70,14 @@ impl SearchState {
         self.running = true;
 
         std::thread::spawn(move || {
-            let report = search_workspace(&root, &query, &SearchOptions::default());
+            let report = search_workspace(
+                &root,
+                &query,
+                &SearchOptions {
+                    case_sensitive: false,
+                    ..SearchOptions::default()
+                },
+            );
             let _ = tx.send(report);
             ctx.request_repaint();
         });
@@ -527,6 +539,39 @@ pub fn render_search_tab(
             search.trigger(ws.root().to_path_buf(), ui.ctx().clone());
         }
     });
+    ui.horizontal(|ui| {
+        ui.toggle_value(&mut search.case_sensitive, "Aa");
+        ui.toggle_value(&mut search.show_replace, "Substituir Global");
+    });
+
+    if search.show_replace {
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut search.replace_with)
+                    .desired_width((ui.available_width() - 88.0).max(70.0))
+                    .hint_text("Substituir por..."),
+            );
+            if ui
+                .add_enabled(
+                    !search.query.trim().is_empty(),
+                    egui::Button::new("Aplicar").small(),
+                )
+                .clicked()
+            {
+                let rep = replace_in_workspace(
+                    ws.root(),
+                    search.query.trim(),
+                    &search.replace_with,
+                    search.case_sensitive,
+                );
+                action = Some(SidebarAction::Notice(format!(
+                    "Substituídas {} ocorrência(s) em {} arquivo(s).",
+                    rep.occurrences_replaced, rep.files_modified
+                )));
+                search.trigger(ws.root().to_path_buf(), ui.ctx().clone());
+            }
+        });
+    }
 
     if search.running {
         ui.label(

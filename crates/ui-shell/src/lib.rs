@@ -3,6 +3,8 @@ mod ai_panel_view;
 mod debug_view;
 mod editor_view;
 mod git_terminal_view;
+mod inline_ai_view;
+mod memories_view;
 mod palette_view;
 mod sidebar_view;
 mod tasks_view;
@@ -15,7 +17,8 @@ use creatingj_lsp_client::{
     Diagnostic, DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
 };
 use creatingj_settings::{
-    Rgb, StudioSettings, ThemeKind, WorkspaceLayoutMode, default_settings_path,
+    OpenFileSession, Rgb, StudioSession, StudioSettings, ThemeKind, WorkspaceLayoutMode,
+    default_settings_path,
 };
 use creatingj_syntax::{FrameworkId, LanguageId, detect_workspace_frameworks};
 use creatingj_telemetry::LatencyTracker;
@@ -36,6 +39,11 @@ use eframe::egui::{
 use git_terminal_view::{
     GitUiAction, GitUiState, render_colored_diff, render_git_tab, render_terminal_tab,
 };
+use inline_ai_view::{
+    InlineAiAction, InlineAiState, LspPopupState, SideBySideDiffState, render_inline_ai_bar,
+    render_lsp_popup, render_side_by_side_diff,
+};
+use memories_view::{MemoriesPanelState, render_memories_tab};
 use palette_view::{ModalKind, PaletteAction, PaletteState, TabEntry, render_active_modal};
 use sidebar_view::{
     ExplorerCrudState, SearchState, SidebarAction, render_explorer_tab, render_search_tab,
@@ -110,6 +118,11 @@ pub struct StudioShellApp {
     search: SearchState,
     ai_state: AiPanelState,
     agent_state: AgentAndTasksState,
+    memories_state: MemoriesPanelState,
+    inline_ai: InlineAiState,
+    sbs_diff: Option<SideBySideDiffState>,
+    lsp_popup: LspPopupState,
+    lsp_doc_version: i64,
     right_tab: RightPanelTab,
     git_state: GitUiState,
     terminal: TerminalSession,
@@ -144,6 +157,11 @@ impl StudioShellApp {
             search: SearchState::default(),
             ai_state: AiPanelState::default(),
             agent_state: AgentAndTasksState::default(),
+            memories_state: MemoriesPanelState::default(),
+            inline_ai: InlineAiState::default(),
+            sbs_diff: None,
+            lsp_popup: LspPopupState::default(),
+            lsp_doc_version: 1,
             right_tab: RightPanelTab::Chat,
             git_state: GitUiState::default(),
             terminal: TerminalSession::new(),
@@ -170,8 +188,56 @@ impl StudioShellApp {
             } else if path.is_dir() {
                 app.open_workspace(path);
             }
+        } else {
+            app.restore_last_session();
         }
         app
+    }
+
+    fn restore_last_session(&mut self) {
+        let session = StudioSession::load_default();
+        if let Some(ws) = session.last_workspace {
+            let ws_path = PathBuf::from(&ws);
+            if ws_path.is_dir() {
+                self.open_workspace(ws_path);
+            }
+        }
+        for file in session.open_files {
+            let p = PathBuf::from(&file.path);
+            if p.is_file() {
+                self.open_file_at(p, Some(file.line), Some(file.col));
+            }
+        }
+        if let Some(active) = session.active_tab
+            && active < self.tabs.len()
+        {
+            self.active_tab = Some(active);
+        }
+    }
+
+    fn save_session(&self) {
+        let open_files = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let path = t.editor.file_path()?;
+                let pt = t.editor.cursor_point();
+                Some(OpenFileSession {
+                    path: path.display().to_string(),
+                    line: pt.line,
+                    col: pt.col,
+                })
+            })
+            .collect();
+        let session = StudioSession {
+            last_workspace: self
+                .workspace_tree
+                .as_ref()
+                .map(|t| t.root().display().to_string()),
+            open_files,
+            active_tab: self.active_tab,
+        };
+        let _ = session.save_default();
     }
 
     pub fn open_workspace(&mut self, root: PathBuf) {
@@ -200,6 +266,7 @@ impl StudioShellApp {
                     format!(" ({})", names.join(", "))
                 };
                 self.workspace_tree = Some(tree);
+                self.save_session();
                 self.status_notice = Some(format!("Workspace aberto em modo lazy{fw_summary}."));
             }
             Err(err) => {
@@ -267,7 +334,11 @@ impl StudioShellApp {
                 Ok(()) => {
                     if let Some(ws) = &mut self.workspace_tree {
                         let _ = ws.refresh();
+                        let root = ws.root().to_path_buf();
+                        tab.refresh_git_meta(Some(&root));
+                        self.git_state.refresh(&root);
                     }
+                    self.save_session();
                     self.status_notice = Some(format!("Salvo em {}.", path.display()));
                 }
                 Err(err) => {
@@ -385,12 +456,17 @@ impl StudioShellApp {
                         false,
                     );
                 }
-                self.tabs.push(OpenTab::from_editor(editor));
+                let mut tab = OpenTab::from_editor(editor);
+                if let Some(ws) = &self.workspace_tree {
+                    tab.refresh_git_meta(Some(ws.root()));
+                }
+                self.tabs.push(tab);
                 let new_idx = self.tabs.len() - 1;
                 if self.split_enabled && self.secondary_tab.is_none() && self.active_tab.is_some() {
                     self.secondary_tab = self.active_tab;
                 }
                 self.active_tab = Some(new_idx);
+                self.save_session();
                 self.status_notice = None;
             }
             Err(err) => {
@@ -566,6 +642,7 @@ impl StudioShellApp {
                 self.secondary_tab = Some(s - 1);
             }
         }
+        self.save_session();
     }
 
     fn jump_active_to_line(&mut self, line: usize) {
@@ -660,10 +737,24 @@ impl StudioShellApp {
             if cmd && i.key_pressed(egui::Key::Comma) {
                 open_modal = Some(ModalKind::Settings);
             }
-            if cmd && i.key_pressed(egui::Key::H) {
+            if cmd && shift && i.key_pressed(egui::Key::H) {
+                action = Some(PaletteAction::OpenGlobalReplace);
+            } else if cmd && i.key_pressed(egui::Key::H) {
                 action = Some(PaletteAction::ToggleReplaceBar);
             } else if cmd && i.key_pressed(egui::Key::F) {
                 action = Some(PaletteAction::ToggleFindBar);
+            }
+            if cmd && !shift && i.key_pressed(egui::Key::K) {
+                action = Some(PaletteAction::OpenInlineAi);
+            }
+            if cmd && !shift && i.key_pressed(egui::Key::Space) {
+                action = Some(PaletteAction::LspComplete);
+            }
+            if cmd && !shift && i.key_pressed(egui::Key::I) {
+                action = Some(PaletteAction::LspHover);
+            }
+            if i.key_pressed(egui::Key::F12) {
+                action = Some(PaletteAction::LspGotoDefinition);
             }
             if cmd && shift && i.key_pressed(egui::Key::V) {
                 action = Some(PaletteAction::ToggleMarkdownPreview);
@@ -713,6 +804,12 @@ impl StudioShellApp {
         if close_overlays {
             if self.palette_state.kind != ModalKind::None {
                 self.palette_state.close();
+            } else if self.inline_ai.open {
+                self.inline_ai.close();
+            } else if self.lsp_popup.is_open() {
+                self.lsp_popup.clear();
+            } else if self.sbs_diff.is_some() {
+                self.sbs_diff = None;
             } else if self.buffer_find.open {
                 self.buffer_find.close_bar();
             }
@@ -755,11 +852,16 @@ impl StudioShellApp {
             PaletteAction::NewFile => self.open_new_scratch_editor(),
             PaletteAction::SaveActive => {
                 let mut need_save_as = false;
+                let mut saved_ok = false;
                 if let Some(idx) = self.active_tab
                     && let Some(tab) = self.tabs.get_mut(idx)
                 {
                     match tab.try_save_checked(false) {
                         Ok(SaveOutcome::Saved) => {
+                            saved_ok = true;
+                            if let Some(ws) = &self.workspace_tree {
+                                tab.refresh_git_meta(Some(ws.root()));
+                            }
                             self.status_notice = Some("Arquivo salvo com segurança.".to_owned());
                         }
                         Ok(SaveOutcome::ExternalConflict) => {
@@ -771,6 +873,12 @@ impl StudioShellApp {
                             self.status_notice = Some(format!("Erro ao salvar: {err}"));
                         }
                     }
+                }
+                if saved_ok {
+                    if let Some(ws) = &self.workspace_tree {
+                        self.git_state.refresh(ws.root());
+                    }
+                    self.save_session();
                 }
                 if need_save_as {
                     self.spawn_save_as_picker(ctx.clone());
@@ -926,6 +1034,170 @@ impl StudioShellApp {
                 self.settings.show_sidebar = true;
                 self.sidebar_tab = SidebarTab::Outline;
             }
+            PaletteAction::OpenInlineAi => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    let mut snippet = tab.editor.selected_text();
+                    if snippet.is_empty() {
+                        let line = tab.editor.cursor_point().line;
+                        let line_text = tab.editor.buffer().line_text_without_newline(line);
+                        let line_len = line_text.chars().count();
+                        tab.editor.set_cursor_point(Point { line, col: 0 }, false);
+                        tab.editor
+                            .set_cursor_point(Point { line, col: line_len }, true);
+                        snippet = line_text;
+                    }
+                    self.inline_ai
+                        .open_for_snippet(snippet, tab.language.display_name());
+                } else {
+                    self.status_notice =
+                        Some("Abra um arquivo para usar o Inline IA (Ctrl+K).".to_owned());
+                }
+            }
+            PaletteAction::OpenGlobalReplace => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Search;
+                self.search.show_replace = true;
+            }
+            PaletteAction::LspComplete => self.trigger_lsp_complete(),
+            PaletteAction::LspHover => self.trigger_lsp_hover(),
+            PaletteAction::LspGotoDefinition => self.trigger_lsp_goto_definition(),
+            PaletteAction::FoldAtCursor => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    if tab.fold_at_cursor() {
+                        self.status_notice = Some("Bloco recolhido (Code Folding).".to_owned());
+                    } else {
+                        self.status_notice =
+                            Some("Nenhum bloco dobrável encontrado nesta linha.".to_owned());
+                    }
+                }
+            }
+            PaletteAction::UnfoldAtCursor => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    if tab.unfold_at_cursor() {
+                        self.status_notice = Some("Bloco expandido.".to_owned());
+                    } else {
+                        self.status_notice = Some("Nenhum bloco recolhido aqui.".to_owned());
+                    }
+                }
+            }
+            PaletteAction::SelectAllOccurrences => {
+                if let Some(idx) = self.active_tab
+                    && let Some(tab) = self.tabs.get_mut(idx)
+                {
+                    let count = tab.editor.select_all_occurrences();
+                    if count > 0 {
+                        self.status_notice =
+                            Some(format!("{count} ocorrências selecionadas (multi-cursor)."));
+                    }
+                }
+            }
+            PaletteAction::ToggleMinimap => {
+                self.settings.editor.show_minimap = !self.settings.editor.show_minimap;
+                self.status_notice = Some(if self.settings.editor.show_minimap {
+                    "Minimapa ativado.".to_owned()
+                } else {
+                    "Minimapa desativado.".to_owned()
+                });
+            }
+            PaletteAction::ToggleInlineBlame => {
+                self.settings.editor.show_inline_blame = !self.settings.editor.show_inline_blame;
+                self.status_notice = Some(if self.settings.editor.show_inline_blame {
+                    "Git Blame inline ativado.".to_owned()
+                } else {
+                    "Git Blame inline desativado.".to_owned()
+                });
+            }
+        }
+    }
+
+    fn sync_active_doc_with_lsp(&mut self) -> Option<(PathBuf, usize, usize)> {
+        let client = self.lsp_client.as_ref()?;
+        let tab = self.active_tab.and_then(|i| self.tabs.get(i))?;
+        let path = tab.editor.file_path()?.to_path_buf();
+        let pt = tab.editor.cursor_point();
+        self.lsp_doc_version += 1;
+        let _ = client.did_change(
+            &path,
+            self.lsp_doc_version,
+            &tab.editor.buffer().to_lf_string(),
+        );
+        Some((path, pt.line, pt.col))
+    }
+
+    fn trigger_lsp_complete(&mut self) {
+        let Some((path, line, col)) = self.sync_active_doc_with_lsp() else {
+            self.status_notice =
+                Some("Inicie o LSP clicando em 'LSP: off' nos breadcrumbs.".to_owned());
+            return;
+        };
+        if let Some(client) = &self.lsp_client {
+            match client.completion(&path, line, col, std::time::Duration::from_millis(1200)) {
+                Ok(items) if !items.is_empty() => {
+                    self.lsp_popup.hover_text = None;
+                    self.lsp_popup.completions = items;
+                }
+                Ok(_) => {
+                    self.status_notice = Some("Nenhuma sugestão LSP nesta posição.".to_owned());
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("LSP completion: {err}"));
+                }
+            }
+        }
+    }
+
+    fn trigger_lsp_hover(&mut self) {
+        let Some((path, line, col)) = self.sync_active_doc_with_lsp() else {
+            self.status_notice =
+                Some("Inicie o LSP clicando em 'LSP: off' nos breadcrumbs.".to_owned());
+            return;
+        };
+        if let Some(client) = &self.lsp_client {
+            match client.hover(&path, line, col, std::time::Duration::from_millis(1200)) {
+                Ok(Some(text)) if !text.trim().is_empty() => {
+                    self.lsp_popup.completions.clear();
+                    self.lsp_popup.hover_text = Some(text);
+                }
+                Ok(_) => {
+                    self.status_notice = Some("Sem documentação hover nesta posição.".to_owned());
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("LSP hover: {err}"));
+                }
+            }
+        }
+    }
+
+    fn trigger_lsp_goto_definition(&mut self) {
+        let Some((path, line, col)) = self.sync_active_doc_with_lsp() else {
+            self.status_notice =
+                Some("Inicie o LSP clicando em 'LSP: off' nos breadcrumbs.".to_owned());
+            return;
+        };
+        let target = self.lsp_client.as_ref().map(|client| {
+            client.goto_definition(&path, line, col, std::time::Duration::from_millis(1200))
+        });
+        match target {
+            Some(Ok(Some(loc))) => {
+                if let Some(dest) = file_uri_to_path(&loc.uri) {
+                    self.open_file_at(dest, Some(loc.line), Some(loc.character));
+                    self.status_notice =
+                        Some(format!("Definição encontrada (L{}).", loc.line + 1));
+                }
+            }
+            Some(Ok(None)) => {
+                self.status_notice = Some("Definição não encontrada pelo LSP.".to_owned());
+            }
+            Some(Err(err)) => {
+                self.status_notice = Some(format!("LSP definition: {err}"));
+            }
+            None => {}
         }
     }
 
@@ -1438,14 +1710,22 @@ impl StudioShellApp {
                     }
                     SidebarTab::Git => {
                         let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
-                        if let Some(git_action) =
-                            render_git_tab(ui, &mut self.git_state, root, palette)
-                        {
+                        if let Some(git_action) = render_git_tab(
+                            ui,
+                            &mut self.git_state,
+                            root,
+                            self.ai_state.session.as_ref(),
+                            &self.settings.platform,
+                            palette,
+                        ) {
                             match git_action {
                                 GitUiAction::ShowDiff(diff) => {
                                     self.output_text = diff;
                                     self.settings.show_bottom_panel = true;
                                     self.bottom_tab = BottomTab::Output;
+                                }
+                                GitUiAction::ShowSideBySideDiff { title, rows } => {
+                                    self.sbs_diff = Some(SideBySideDiffState { title, rows });
                                 }
                                 GitUiAction::Notice(msg) => {
                                     pending_action = Some(SidebarAction::Notice(msg));
@@ -1554,6 +1834,7 @@ impl StudioShellApp {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.right_tab, RightPanelTab::Chat, "Chat IA");
                     ui.selectable_value(&mut self.right_tab, RightPanelTab::Agent, "Agente");
+                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Memories, "Memórias");
                     ui.selectable_value(&mut self.right_tab, RightPanelTab::RemoteTasks, "Tarefas");
                 });
                 ui.separator();
@@ -1577,6 +1858,13 @@ impl StudioShellApp {
                             palette,
                         );
                     }
+                    RightPanelTab::Memories => render_memories_tab(
+                        ui,
+                        &mut self.memories_state,
+                        self.ai_state.session.as_ref(),
+                        &self.settings.platform,
+                        palette,
+                    ),
                     RightPanelTab::RemoteTasks => render_remote_tasks_tab(
                         ui,
                         &mut self.agent_state,
@@ -1784,6 +2072,12 @@ impl StudioShellApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ui, |ui| {
+                if let Some(diff) = &self.sbs_diff {
+                    if render_side_by_side_diff(ui, diff, palette) {
+                        self.sbs_diff = None;
+                    }
+                    return;
+                }
                 if self.tabs.is_empty() {
                     self.render_welcome_screen(ui);
                     return;
@@ -1932,11 +2226,23 @@ impl StudioShellApp {
         {
             self.status_notice = Some(msg);
         }
+        if is_primary
+            && let Some(InlineAiAction::AcceptReplacement(code)) = render_inline_ai_bar(
+                ui,
+                &mut self.inline_ai,
+                self.ai_state.session.as_ref(),
+                &self.settings.platform,
+                palette,
+            )
+        {
+            tab.editor.insert_text(&code);
+            self.status_notice = Some("Edição Inline IA aplicada ao buffer.".to_owned());
+        }
         if let Some(msg) = render_conflict_banner(ui, tab, palette) {
             self.status_notice = Some(msg);
         }
         let mut request_save_as = false;
-        if is_primary && self.palette_state.kind == ModalKind::None {
+        if is_primary && self.palette_state.kind == ModalKind::None && !self.inline_ai.open {
             let (msg, save_as) = handle_editor_events(ui, tab, &self.settings.editor);
             if let Some(m) = msg {
                 self.status_notice = Some(m);
@@ -2098,10 +2404,14 @@ impl StudioShellApp {
                                             ("Ctrl+Shift+P", "Paleta de Comandos completa"),
                                             ("Ctrl+Shift+B", "Executar Tasks (Cargo, Maven, npm, Make)"),
                                             ("Ctrl+Shift+O", "Outline de símbolos do arquivo"),
-                                            ("Ctrl+F / Ctrl+H", "Buscar / Buscar e Substituir"),
+                                            ("Ctrl+F / Ctrl+H", "Buscar / Buscar e Substituir no arquivo"),
+                                            ("Ctrl+Shift+H", "Buscar e Substituir Global no workspace"),
+                                            ("Ctrl+K", "Inline IA (editar trecho com preview)"),
+                                            ("Ctrl+D / Alt+Click", "Multi-Cursor real (Ctrl+Shift+L todas)"),
+                                            ("Ctrl+Shift+[ / ]", "Code Folding (recolher / expandir bloco)"),
+                                            ("Ctrl+Space / F12", "Autocomplete LSP / Ir para Definição"),
                                             ("Ctrl+/  ·  Alt+↑↓", "Comentar linha  ·  Mover linha"),
-                                            ("Ctrl+D  ·  Ctrl+\\", "Selecionar palavra  ·  Split View"),
-                                            ("Ctrl+Shift+V / ,", "Preview Markdown / Configurações"),
+                                            ("Ctrl+\\  ·  Ctrl+,", "Split View  ·  Configurações"),
                                         ] {
                                             ui.label(
                                                 RichText::new(key)
@@ -2225,6 +2535,11 @@ impl eframe::App for StudioShellApp {
         self.search.poll_results();
         self.ai_state.poll_events();
         self.agent_state.poll_events();
+        self.memories_state.poll_events();
+        self.inline_ai.poll_events();
+        if let Some(msg) = self.git_state.poll_ai_commit() {
+            self.status_notice = Some(msg);
+        }
 
         self.render_top_bar(ui);
         self.render_status_bar(ui);
@@ -2270,6 +2585,13 @@ impl eframe::App for StudioShellApp {
             palette,
         ) {
             self.dispatch_palette_action(act, &ctx);
+        }
+
+        if let Some(insert_txt) = render_lsp_popup(&ctx, &mut self.lsp_popup, palette)
+            && let Some(idx) = self.active_tab
+            && let Some(tab) = self.tabs.get_mut(idx)
+        {
+            tab.editor.insert_text(&insert_txt);
         }
 
         self.frame_tracker.record(start.elapsed());

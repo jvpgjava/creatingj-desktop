@@ -1,4 +1,5 @@
 use crate::to_color;
+use creatingj_git_client::{BlameLine, LineChangeKind, blame_file, file_line_changes};
 use creatingj_lsp_client::{Diagnostic, DiagnosticSeverity};
 use creatingj_settings::{EditorSettings, ThemeKind, ThemePalette};
 use creatingj_syntax::{
@@ -13,7 +14,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Event, FontId, Frame, Key, Layout, Margin, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, Vec2,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 #[derive(Default)]
@@ -139,6 +140,9 @@ pub struct OpenTab {
     pub external_conflict: bool,
     pub bookmarks: BTreeSet<usize>,
     pub breakpoints: BTreeSet<usize>,
+    pub folded_ranges: BTreeMap<usize, usize>,
+    pub git_changes: HashMap<usize, LineChangeKind>,
+    pub git_blame: HashMap<usize, BlameLine>,
     pub markdown_preview: bool,
     highlight_cache: LineHighlightCache,
     outline_cache: OutlineCache,
@@ -160,6 +164,9 @@ impl OpenTab {
             external_conflict: false,
             bookmarks: BTreeSet::new(),
             breakpoints: BTreeSet::new(),
+            folded_ranges: BTreeMap::new(),
+            git_changes: HashMap::new(),
+            git_blame: HashMap::new(),
             markdown_preview: false,
             highlight_cache: LineHighlightCache::default(),
             outline_cache: OutlineCache::default(),
@@ -176,6 +183,56 @@ impl OpenTab {
         self.language = language;
         self.highlight_cache = LineHighlightCache::default();
         self.outline_cache = OutlineCache::default();
+    }
+
+    pub fn refresh_git_meta(&mut self, workspace_root: Option<&Path>) {
+        self.git_changes.clear();
+        self.git_blame.clear();
+        let Some(root) = workspace_root else {
+            return;
+        };
+        let Some(file) = self.editor.file_path() else {
+            return;
+        };
+        let Ok(rel) = file.strip_prefix(root) else {
+            return;
+        };
+        self.git_changes = file_line_changes(root, rel);
+        self.git_blame = blame_file(root, rel);
+    }
+
+    pub fn fold_at_cursor(&mut self) -> bool {
+        let line = self.editor.cursor_point().line;
+        if let Some(end) = self.editor.find_fold_end_line(line) {
+            self.folded_ranges.insert(line, end);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unfold_at_cursor(&mut self) -> bool {
+        let line = self.editor.cursor_point().line;
+        if self.folded_ranges.remove(&line).is_some() {
+            return true;
+        }
+        let enclosing = self
+            .folded_ranges
+            .iter()
+            .find(|&(&s, &e)| line >= s && line <= e)
+            .map(|(&s, _)| s);
+        if let Some(start) = enclosing {
+            self.folded_ranges.remove(&start);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_line_hidden_by_fold(&self, line_idx: usize) -> bool {
+        self.folded_ranges
+            .iter()
+            .any(|(&start, &end)| line_idx > start && line_idx <= end)
     }
 
     pub fn toggle_breakpoint_at(&mut self, line: usize) -> bool {
@@ -751,7 +808,30 @@ pub fn handle_editor_events(
                         tab.editor.duplicate_current_line();
                     }
                     Key::D if cmd => {
-                        tab.editor.select_current_word_or_next();
+                        let count = tab.editor.add_next_occurrence();
+                        if count > 1 {
+                            notice = Some(format!("{count} cursores simultâneos ativos (Esc limpa)."));
+                        }
+                    }
+                    Key::L if cmd && modifiers.shift => {
+                        let count = tab.editor.select_all_occurrences();
+                        if count > 1 {
+                            notice = Some(format!("{count} ocorrências selecionadas (Esc limpa)."));
+                        }
+                    }
+                    Key::OpenBracket if cmd && modifiers.shift => {
+                        if tab.fold_at_cursor() {
+                            notice = Some("Bloco recolhido (Ctrl+Shift+] expande).".to_owned());
+                        }
+                    }
+                    Key::CloseBracket if cmd && modifiers.shift => {
+                        if tab.unfold_at_cursor() {
+                            notice = Some("Bloco expandido.".to_owned());
+                        }
+                    }
+                    Key::Escape if tab.editor.has_multi_cursor() => {
+                        tab.editor.clear_extra_cursors();
+                        notice = Some("Multi-cursor encerrado.".to_owned());
                     }
                     Key::K if cmd && modifiers.shift => {
                         tab.editor.delete_current_line();
@@ -884,215 +964,385 @@ pub fn paint_virtualized_rows(
     let sel_start_pt = tab.editor.buffer().char_to_point(sel_range.start);
     let sel_end_pt = tab.editor.buffer().char_to_point(sel_range.end);
     let has_selection = !sel_range.is_empty();
+    let extra_points: Vec<(Point, Point, Point)> = tab
+        .editor
+        .extra_selections()
+        .iter()
+        .map(|s| {
+            let r = s.range();
+            (
+                tab.editor.buffer().char_to_point(s.head),
+                tab.editor.buffer().char_to_point(r.start),
+                tab.editor.buffer().char_to_point(r.end),
+            )
+        })
+        .collect();
     let bracket_pair = tab.editor.matching_bracket_pair();
     let buf_version = tab.editor.buffer().version();
     let language = tab.language;
-    let mut clicked_point: Option<(Point, bool)> = None;
+    let mut clicked_point: Option<(Point, bool, bool)> = None;
     let mut word_select_at: Option<(usize, usize)> = None;
     let mut toggle_bp_line: Option<usize> = None;
+    let mut minimap_jump_line: Option<usize> = None;
 
-    ScrollArea::both()
-        .id_salt(("creatingj_editor_scroll", pane_id, active_idx))
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, total_lines, |ui, row_range| {
-            let count = row_range.end.saturating_sub(row_range.start);
-            let visible = tab.editor.viewport_lines(row_range.start, count);
-            let avail_width = ui.available_width().max(480.0);
+    let minimap_w = if cfg.show_minimap { 54.0 } else { 0.0 };
+    let editor_w = (ui.available_width() - minimap_w - 4.0).max(220.0);
+    let editor_h = ui.available_height().max(120.0);
 
-            let cache_hit = tab.highlight_cache.buffer_version == buf_version
-                && tab.highlight_cache.language == Some(language)
-                && tab.highlight_cache.start_line == row_range.start
-                && tab.highlight_cache.spans_by_row.len() == visible.len();
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui(Vec2::new(editor_w, editor_h), |ui| {
+            ScrollArea::both()
+                .id_salt(("creatingj_editor_scroll", pane_id, active_idx))
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, total_lines, |ui, row_range| {
+                    let count = row_range.end.saturating_sub(row_range.start);
+                    let visible = tab.editor.viewport_lines(row_range.start, count);
+                    let avail_width = ui.available_width().max(380.0);
 
-            if !cache_hit {
-                tab.highlight_cache.spans_by_row.clear();
-                let mut lex_state = LexerState::default();
-                for line in &visible {
-                    let (spans, next_state) = highlight_line(language, &line.text, lex_state);
-                    lex_state = next_state;
-                    tab.highlight_cache.spans_by_row.push(spans);
-                }
-                tab.highlight_cache.buffer_version = buf_version;
-                tab.highlight_cache.language = Some(language);
-                tab.highlight_cache.start_line = row_range.start;
-            }
+                    let cache_hit = tab.highlight_cache.buffer_version == buf_version
+                        && tab.highlight_cache.language == Some(language)
+                        && tab.highlight_cache.start_line == row_range.start
+                        && tab.highlight_cache.spans_by_row.len() == visible.len();
 
-            for (offset, line) in visible.iter().enumerate() {
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(avail_width, row_height), Sense::click());
-                let painter = ui.painter_at(rect);
-
-                let line_diag = file_diagnostics.iter().find(|d| d.line == line.line_idx);
-                if line.is_cursor_line {
-                    painter.rect_filled(
-                        rect,
-                        CornerRadius::ZERO,
-                        to_color(palette.bg_elevated).linear_multiply(0.55),
-                    );
-                }
-
-                if cfg.show_line_numbers {
-                    paint_gutter(
-                        &painter,
-                        rect,
-                        gutter_width,
-                        line.line_idx + 1,
-                        line.is_cursor_line,
-                        tab.breakpoints.contains(&line.line_idx),
-                        tab.bookmarks.contains(&line.line_idx),
-                        line_diag.map(|d| d.severity),
-                        &font_id,
-                        palette,
-                    );
-                }
-
-                let text_origin_x = rect.min.x + gutter_width + 10.0;
-                paint_indent_guides(
-                    &painter,
-                    rect,
-                    text_origin_x,
-                    char_width,
-                    &line.text,
-                    cfg.tab_size.max(2),
-                    palette,
-                );
-
-                if let Some(guide_col) = cfg.wrap_guide_column {
-                    let gx = text_origin_x + (guide_col as f32 * char_width);
-                    if gx < rect.max.x {
-                        painter.line_segment(
-                            [Pos2::new(gx, rect.min.y), Pos2::new(gx, rect.max.y)],
-                            Stroke::new(0.5, to_color(palette.border).linear_multiply(0.5)),
-                        );
+                    if !cache_hit {
+                        tab.highlight_cache.spans_by_row.clear();
+                        let mut lex_state = LexerState::default();
+                        for line in &visible {
+                            let (spans, next_state) = highlight_line(language, &line.text, lex_state);
+                            lex_state = next_state;
+                            tab.highlight_cache.spans_by_row.push(spans);
+                        }
+                        tab.highlight_cache.buffer_version = buf_version;
+                        tab.highlight_cache.language = Some(language);
+                        tab.highlight_cache.start_line = row_range.start;
                     }
-                }
 
-                if let Some((b1, b2)) = bracket_pair {
-                    for b in [b1, b2] {
-                        if b.line == line.line_idx {
-                            let bx = text_origin_x + (b.col as f32 * char_width);
-                            let brect = Rect::from_min_max(
-                                Pos2::new(bx, rect.min.y + 1.0),
-                                Pos2::new(bx + char_width, rect.max.y - 1.0),
-                            );
+                    for (offset, line) in visible.iter().enumerate() {
+                        if tab.is_line_hidden_by_fold(line.line_idx) {
+                            continue;
+                        }
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(avail_width, row_height), Sense::click());
+                        let painter = ui.painter_at(rect);
+
+                        let line_diag = file_diagnostics.iter().find(|d| d.line == line.line_idx);
+                        if line.is_cursor_line {
                             painter.rect_filled(
-                                brect,
-                                CornerRadius::same(2),
-                                to_color(palette.accent).linear_multiply(0.24),
-                            );
-                            painter.rect_stroke(
-                                brect,
-                                CornerRadius::same(2),
-                                Stroke::new(1.0, to_color(palette.accent)),
-                                egui::StrokeKind::Inside,
+                                rect,
+                                CornerRadius::ZERO,
+                                to_color(palette.bg_elevated).linear_multiply(0.55),
                             );
                         }
+
+                        if cfg.show_line_numbers {
+                            paint_gutter(
+                                &painter,
+                                rect,
+                                gutter_width,
+                                line.line_idx + 1,
+                                line.is_cursor_line,
+                                tab.breakpoints.contains(&line.line_idx),
+                                tab.bookmarks.contains(&line.line_idx),
+                                tab.git_changes.get(&line.line_idx).copied(),
+                                line_diag.map(|d| d.severity),
+                                &font_id,
+                                palette,
+                            );
+                        }
+
+                        let text_origin_x = rect.min.x + gutter_width + 10.0;
+                        paint_indent_guides(
+                            &painter,
+                            rect,
+                            text_origin_x,
+                            char_width,
+                            &line.text,
+                            cfg.tab_size.max(2),
+                            palette,
+                        );
+
+                        if let Some(guide_col) = cfg.wrap_guide_column {
+                            let gx = text_origin_x + (guide_col as f32 * char_width);
+                            if gx < rect.max.x {
+                                painter.line_segment(
+                                    [Pos2::new(gx, rect.min.y), Pos2::new(gx, rect.max.y)],
+                                    Stroke::new(0.5, to_color(palette.border).linear_multiply(0.5)),
+                                );
+                            }
+                        }
+
+                        if let Some((b1, b2)) = bracket_pair {
+                            for b in [b1, b2] {
+                                if b.line == line.line_idx {
+                                    let bx = text_origin_x + (b.col as f32 * char_width);
+                                    let brect = Rect::from_min_max(
+                                        Pos2::new(bx, rect.min.y + 1.0),
+                                        Pos2::new(bx + char_width, rect.max.y - 1.0),
+                                    );
+                                    painter.rect_filled(
+                                        brect,
+                                        CornerRadius::same(2),
+                                        to_color(palette.accent).linear_multiply(0.24),
+                                    );
+                                    painter.rect_stroke(
+                                        brect,
+                                        CornerRadius::same(2),
+                                        Stroke::new(1.0, to_color(palette.accent)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
+
+                        if !find_matches.is_empty() {
+                            paint_find_matches(
+                                &painter,
+                                rect,
+                                text_origin_x,
+                                char_width,
+                                line.line_idx,
+                                find_matches,
+                                active_find_idx,
+                                palette,
+                            );
+                        }
+
+                        if has_selection
+                            && line.line_idx >= sel_start_pt.line
+                            && line.line_idx <= sel_end_pt.line
+                        {
+                            paint_selection_span(
+                                &painter,
+                                rect,
+                                text_origin_x,
+                                char_width,
+                                line.line_idx,
+                                line.text.chars().count(),
+                                sel_start_pt,
+                                sel_end_pt,
+                                to_color(palette.accent_secondary).linear_multiply(0.32),
+                            );
+                        }
+
+                        for &(eh, es, ee) in &extra_points {
+                            if es != ee && line.line_idx >= es.line && line.line_idx <= ee.line {
+                                paint_selection_span(
+                                    &painter,
+                                    rect,
+                                    text_origin_x,
+                                    char_width,
+                                    line.line_idx,
+                                    line.text.chars().count(),
+                                    es,
+                                    ee,
+                                    to_color(palette.accent).linear_multiply(0.28),
+                                );
+                            }
+                            if eh.line == line.line_idx {
+                                let ex = text_origin_x + (eh.col as f32 * char_width);
+                                paint_caret(&painter, ex, rect, to_color(palette.accent_secondary));
+                            }
+                        }
+
+                        if let Some(spans) = tab.highlight_cache.spans_by_row.get(offset) {
+                            paint_highlighted_line(
+                                ui,
+                                &painter,
+                                text_origin_x,
+                                rect,
+                                &line.text,
+                                spans,
+                                theme,
+                                &font_id,
+                            );
+                        }
+
+                        if let Some(&fold_end) = tab.folded_ranges.get(&line.line_idx) {
+                            let hidden = fold_end.saturating_sub(line.line_idx);
+                            let fx = text_origin_x
+                                + ((line.text.chars().count() + 1) as f32 * char_width);
+                            painter.text(
+                                Pos2::new(fx, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!(" ... [+{hidden} linhas]"),
+                                FontId::monospace((cfg.font_size - 1.5).max(10.0)),
+                                to_color(palette.accent),
+                            );
+                        } else if line.is_cursor_line
+                            && cfg.show_inline_blame
+                            && let Some(blame) = tab.git_blame.get(&line.line_idx)
+                        {
+                            let bx = text_origin_x
+                                + ((line.text.chars().count() + 4) as f32 * char_width);
+                            if bx + 80.0 < rect.max.x {
+                                let label = format!(
+                                    "{} · {} · {}",
+                                    blame.author,
+                                    blame.date,
+                                    blame.summary.chars().take(42).collect::<String>()
+                                );
+                                painter.text(
+                                    Pos2::new(bx, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional((cfg.font_size - 2.0).max(10.0)),
+                                    to_color(palette.text_muted).linear_multiply(0.65),
+                                );
+                            }
+                        }
+
+                        if let Some(diag) = line_diag {
+                            let dcolor = match diag.severity {
+                                DiagnosticSeverity::Error => to_color(palette.danger),
+                                DiagnosticSeverity::Warning => to_color(palette.warning),
+                                _ => to_color(palette.accent_secondary),
+                            };
+                            let dx1 = text_origin_x + (diag.character as f32 * char_width);
+                            let dx2 = (dx1 + (char_width * 8.0)).min(rect.max.x - 4.0);
+                            painter.line_segment(
+                                [Pos2::new(dx1, rect.max.y - 2.0), Pos2::new(dx2, rect.max.y - 2.0)],
+                                Stroke::new(1.5, dcolor),
+                            );
+                            if response.hovered() {
+                                response.clone().on_hover_text(format!(
+                                    "[{}] {}",
+                                    diag.severity.label(),
+                                    diag.message
+                                ));
+                            }
+                        }
+
+                        if line.is_cursor_line {
+                            let caret_x = text_origin_x + (cursor_pt.col as f32 * char_width);
+                            paint_caret(&painter, caret_x, rect, to_color(palette.accent));
+                        }
+
+                        if response.double_clicked()
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            let rel_x = (pos.x - text_origin_x).max(0.0);
+                            let col = (rel_x / char_width.max(1.0)).round() as usize;
+                            word_select_at = Some((line.line_idx, col));
+                        } else if response.clicked()
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            if cfg.show_line_numbers && pos.x <= rect.min.x + gutter_width {
+                                toggle_bp_line = Some(line.line_idx);
+                            } else {
+                                let rel_x = (pos.x - text_origin_x).max(0.0);
+                                let col = (rel_x / char_width.max(1.0)).round() as usize;
+                                let (shift, alt) =
+                                    ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
+                                clicked_point = Some((
+                                    Point {
+                                        line: line.line_idx,
+                                        col,
+                                    },
+                                    shift,
+                                    alt,
+                                ));
+                            }
+                        }
                     }
-                }
-
-                if !find_matches.is_empty() {
-                    paint_find_matches(
-                        &painter,
-                        rect,
-                        text_origin_x,
-                        char_width,
-                        line.line_idx,
-                        find_matches,
-                        active_find_idx,
-                        palette,
-                    );
-                }
-
-                if has_selection
-                    && line.line_idx >= sel_start_pt.line
-                    && line.line_idx <= sel_end_pt.line
-                {
-                    paint_selection_span(
-                        &painter,
-                        rect,
-                        text_origin_x,
-                        char_width,
-                        line.line_idx,
-                        line.text.chars().count(),
-                        sel_start_pt,
-                        sel_end_pt,
-                        to_color(palette.accent_secondary).linear_multiply(0.32),
-                    );
-                }
-
-                if let Some(spans) = tab.highlight_cache.spans_by_row.get(offset) {
-                    paint_highlighted_line(
-                        ui,
-                        &painter,
-                        text_origin_x,
-                        rect,
-                        &line.text,
-                        spans,
-                        theme,
-                        &font_id,
-                    );
-                }
-
-                if let Some(diag) = line_diag {
-                    let dcolor = match diag.severity {
-                        DiagnosticSeverity::Error => to_color(palette.danger),
-                        DiagnosticSeverity::Warning => to_color(palette.warning),
-                        _ => to_color(palette.accent_secondary),
-                    };
-                    let dx1 = text_origin_x + (diag.character as f32 * char_width);
-                    let dx2 = (dx1 + (char_width * 8.0)).min(rect.max.x - 4.0);
-                    painter.line_segment(
-                        [Pos2::new(dx1, rect.max.y - 2.0), Pos2::new(dx2, rect.max.y - 2.0)],
-                        Stroke::new(1.5, dcolor),
-                    );
-                    if response.hovered() {
-                        response.clone().on_hover_text(format!(
-                            "[{}] {}",
-                            diag.severity.label(),
-                            diag.message
-                        ));
-                    }
-                }
-
-                if line.is_cursor_line {
-                    let caret_x = text_origin_x + (cursor_pt.col as f32 * char_width);
-                    paint_caret(&painter, caret_x, rect, to_color(palette.accent));
-                }
-
-                if response.double_clicked()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    let rel_x = (pos.x - text_origin_x).max(0.0);
-                    let col = (rel_x / char_width.max(1.0)).round() as usize;
-                    word_select_at = Some((line.line_idx, col));
-                } else if response.clicked()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    if cfg.show_line_numbers && pos.x <= rect.min.x + gutter_width {
-                        toggle_bp_line = Some(line.line_idx);
-                    } else {
-                        let rel_x = (pos.x - text_origin_x).max(0.0);
-                        let col = (rel_x / char_width.max(1.0)).round() as usize;
-                        let shift = ui.input(|i| i.modifiers.shift);
-                        clicked_point = Some((
-                            Point {
-                                line: line.line_idx,
-                                col,
-                            },
-                            shift,
-                        ));
-                    }
-                }
-            }
+                });
         });
 
-    if let Some(bp_line) = toggle_bp_line {
+        if cfg.show_minimap {
+            minimap_jump_line = paint_lightweight_minimap(
+                ui,
+                Vec2::new(minimap_w, editor_h),
+                tab,
+                total_lines,
+                cursor_pt.line,
+                palette,
+            );
+        }
+    });
+
+    if let Some(jump_ln) = minimap_jump_line {
+        tab.editor
+            .set_cursor_point(Point { line: jump_ln, col: 0 }, false);
+    } else if let Some(bp_line) = toggle_bp_line {
         tab.toggle_breakpoint_at(bp_line);
     } else if let Some((line_idx, col)) = word_select_at {
         select_word_at(&mut tab.editor, line_idx, col);
-    } else if let Some((pt, extend)) = clicked_point {
-        tab.editor.set_cursor_point(pt, extend);
+    } else if let Some((pt, extend, alt)) = clicked_point {
+        if alt {
+            tab.editor.add_cursor_at_point(pt);
+        } else {
+            tab.editor.clear_extra_cursors();
+            tab.editor.set_cursor_point(pt, extend);
+        }
     }
+}
+
+fn paint_lightweight_minimap(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    tab: &OpenTab,
+    total_lines: usize,
+    cursor_line: usize,
+    palette: ThemePalette,
+) -> Option<usize> {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, to_color(palette.bg_panel));
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        Stroke::new(0.5, to_color(palette.border)),
+    );
+
+    let max_samples = ((rect.height() / 3.0) as usize).clamp(1, 240);
+    let step = (total_lines / max_samples).max(1);
+    let usable_w = (rect.width() - 8.0).max(10.0);
+
+    for slot in 0..max_samples {
+        let ln = slot * step;
+        if ln >= total_lines {
+            break;
+        }
+        let y = rect.min.y + 3.0 + (slot as f32 * 3.0);
+        if y + 2.0 > rect.max.y {
+            break;
+        }
+        let text = tab.editor.buffer().line_text_without_newline(ln);
+        let len = text.trim().chars().count();
+        if len > 0 {
+            let bar_w = ((len as f32 / 100.0).min(1.0) * usable_w).max(4.0);
+            let color = match tab.git_changes.get(&ln) {
+                Some(LineChangeKind::Added) => to_color(palette.success).linear_multiply(0.75),
+                Some(LineChangeKind::Modified) => to_color(palette.warning).linear_multiply(0.75),
+                Some(LineChangeKind::Deleted) => to_color(palette.danger).linear_multiply(0.75),
+                None => to_color(palette.text_muted).linear_multiply(0.35),
+            };
+            painter.line_segment(
+                [Pos2::new(rect.min.x + 4.0, y), Pos2::new(rect.min.x + 4.0 + bar_w, y)],
+                Stroke::new(1.5, color),
+            );
+        }
+    }
+
+    if total_lines > 0 {
+        let ratio = (cursor_line as f32 / total_lines as f32).clamp(0.0, 1.0);
+        let cy = rect.min.y + ratio * (rect.height() - 6.0);
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.min.x + 1.0, cy),
+                Pos2::new(rect.max.x - 1.0, (cy + 4.0).min(rect.max.y)),
+            ),
+            CornerRadius::ZERO,
+            to_color(palette.accent).linear_multiply(0.65),
+        );
+    }
+
+    if response.clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let ratio = ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let target = ((ratio * total_lines as f32) as usize).min(total_lines.saturating_sub(1));
+        return Some(target);
+    }
+    None
 }
 
 fn paint_indent_guides(
@@ -1230,6 +1480,7 @@ fn paint_gutter(
     is_cursor_line: bool,
     has_breakpoint: bool,
     has_bookmark: bool,
+    git_change: Option<LineChangeKind>,
     diag_severity: Option<DiagnosticSeverity>,
     font_id: &FontId,
     palette: ThemePalette,
@@ -1242,6 +1493,21 @@ fn paint_gutter(
             Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 2.5, rect.max.y)),
             CornerRadius::ZERO,
             to_color(palette.accent),
+        );
+    }
+    if let Some(change) = git_change {
+        let gcolor = match change {
+            LineChangeKind::Added => to_color(palette.success),
+            LineChangeKind::Modified => to_color(palette.warning),
+            LineChangeKind::Deleted => to_color(palette.danger),
+        };
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.min.x + gutter_width - 3.0, rect.min.y + 1.0),
+                Pos2::new(rect.min.x + gutter_width, rect.max.y - 1.0),
+            ),
+            CornerRadius::ZERO,
+            gcolor,
         );
     }
     if has_breakpoint {

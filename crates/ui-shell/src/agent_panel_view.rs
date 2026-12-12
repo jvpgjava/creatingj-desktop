@@ -20,6 +20,7 @@ pub enum RightPanelTab {
     #[default]
     Chat,
     Agent,
+    Memories,
     RemoteTasks,
 }
 

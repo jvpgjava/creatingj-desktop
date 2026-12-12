@@ -6,10 +6,11 @@ pub mod storage;
 use creatingj_settings::validate_transport_url;
 use models::{
     AgentRunDetail, ConversationHistory, ConversationSummary, ConversationsPage,
-    CreateAgentRunRequest, CreateConversationRequest, CurrentUser, DecisionRequest,
-    PasswordLoginRequest, PasswordLoginResponse, PkceTokenRequest, ProblemDetail, ProjectsPage,
-    RefreshTokenRequest, RemoteTaskDetail, RemoteTasksResponse, SendMessageRequest,
-    SseGenerationEvent, TokenPairResponse,
+    CreateAgentRunRequest, CreateConversationRequest, CreateUserMemoryRequest, CurrentUser,
+    DecisionRequest, ImportUserMemoriesRequest, ImportUserMemoriesResponse, PasswordLoginRequest,
+    PasswordLoginResponse, PkceTokenRequest, ProblemDetail, ProjectsPage, RefreshTokenRequest,
+    RemoteTaskDetail, RemoteTasksResponse, SendMessageRequest, SseGenerationEvent,
+    TokenPairResponse, UpdateUserMemoryRequest, UserMemoriesResponse, UserMemoryDto,
 };
 use pkce::{CLIENT_ID, LoopbackCallbackServer, PkceChallenge, build_authorize_url};
 use serde::Serialize;
@@ -280,6 +281,81 @@ impl CreatingJApiClient {
                 action: action.to_owned(),
             },
         )
+    }
+
+    pub fn list_memories(&self, access_token: &str) -> Result<UserMemoriesResponse, AiClientError> {
+        self.get_json("/api/v1/memories", access_token)
+    }
+
+    pub fn create_memory(
+        &self,
+        access_token: &str,
+        req: &CreateUserMemoryRequest,
+    ) -> Result<UserMemoryDto, AiClientError> {
+        self.post_json("/api/v1/memories", Some(access_token), req)
+    }
+
+    pub fn update_memory(
+        &self,
+        access_token: &str,
+        memory_id: &str,
+        req: &UpdateUserMemoryRequest,
+    ) -> Result<UserMemoryDto, AiClientError> {
+        let url = format!("{}/api/v1/memories/{memory_id}", self.base_url);
+        let response = self
+            .agent
+            .patch(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .send_json(req)
+            .map_err(|e| AiClientError::Network(redact::redact_secrets(&e.to_string())))?;
+        decode_response(response)
+    }
+
+    pub fn delete_memory(&self, access_token: &str, memory_id: &str) -> Result<(), AiClientError> {
+        let url = format!("{}/api/v1/memories/{memory_id}", self.base_url);
+        let response = self
+            .agent
+            .delete(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|e| AiClientError::Network(redact::redact_secrets(&e.to_string())))?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let body = response
+                .into_body()
+                .read_to_string()
+                .unwrap_or_default();
+            Err(parse_api_error(status, &body))
+        }
+    }
+
+    pub fn import_memories(
+        &self,
+        access_token: &str,
+        req: &ImportUserMemoriesRequest,
+    ) -> Result<ImportUserMemoriesResponse, AiClientError> {
+        self.post_json("/api/v1/memories/import", Some(access_token), req)
+    }
+
+    pub fn ask_one_shot(
+        &self,
+        access_token: &str,
+        title: &str,
+        prompt: &str,
+    ) -> Result<String, AiClientError> {
+        let conv = self.create_conversation(access_token, title)?;
+        let cancel = AtomicBool::new(false);
+        let mut collected = String::new();
+        self.stream_message(access_token, &conv.id, prompt, &cancel, |ev| {
+            if let Some(delta) = ev.delta {
+                collected.push_str(&delta);
+            }
+        })?;
+        Ok(collected)
     }
 
     fn get_json<T: DeserializeOwned>(
