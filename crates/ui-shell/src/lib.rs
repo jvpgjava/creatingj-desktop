@@ -68,7 +68,7 @@ use std::time::Instant;
 use tasks_view::{WorkspaceTask, discover_workspace_tasks};
 
 pub const TAGLINE: &str = "Não existe limite para sua imaginação.";
-const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/creatingj-mascot.png");
+const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/creatingj-ide.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarTab {

@@ -1,0 +1,25 @@
+[package]
+name = "creatingj-installer-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "creatingj-studio-setup"
+path = "src/main.rs"
+
+[features]
+default = []
+embedded-payload = []
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

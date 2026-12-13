@@ -15,6 +15,7 @@ members = [
     "crates/agent-bridge",
     "crates/ui-shell",
     "crates/desktop-app",
+    "crates/installer-app",
 ]
 
 [workspace.package]
