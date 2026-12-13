@@ -1,7 +1,8 @@
 use crate::to_color;
 use creatingj_ai_client::CreatingJApiClient;
 use creatingj_ai_client::models::{
-    CreateUserMemoryRequest, ImportUserMemoriesRequest, UpdateUserMemoryRequest, UserMemoryDto,
+    CreateProjectRuleRequest, CreateUserMemoryRequest, ImportUserMemoriesRequest, ProjectRuleDto,
+    ProjectSummary, UpdateProjectRuleRequest, UpdateUserMemoryRequest, UserMemoryDto,
 };
 use creatingj_ai_client::redact::redact_secrets;
 use creatingj_ai_client::storage::StoredSession;
@@ -10,17 +11,27 @@ use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stro
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemorySubView {
+    #[default]
+    Memories,
+    ProjectRules,
+}
+
 enum MemoryEvent {
     Loaded {
         items: Vec<UserMemoryDto>,
         enabled_count: i32,
         max_allowed: i32,
     },
+    ProjectsLoaded(Vec<ProjectSummary>),
+    RulesLoaded(Vec<ProjectRuleDto>),
     Notice(String),
     Error(String),
 }
 
 pub struct MemoriesPanelState {
+    pub sub_view: MemorySubView,
     pub items: Vec<UserMemoryDto>,
     pub enabled_count: i32,
     pub max_allowed: i32,
@@ -31,6 +42,13 @@ pub struct MemoriesPanelState {
     pub show_import: bool,
     pub import_source: String,
     pub import_raw: String,
+    pub projects: Vec<ProjectSummary>,
+    pub selected_project_id: Option<String>,
+    pub rules: Vec<ProjectRuleDto>,
+    pub new_rule_category: String,
+    pub new_rule_title: String,
+    pub new_rule_content: String,
+    pub new_rule_priority: i32,
     pub status_line: Option<String>,
     pub error_line: Option<String>,
     rx: Option<Receiver<MemoryEvent>>,
@@ -39,6 +57,7 @@ pub struct MemoriesPanelState {
 impl Default for MemoriesPanelState {
     fn default() -> Self {
         Self {
+            sub_view: MemorySubView::Memories,
             items: Vec::new(),
             enabled_count: 0,
             max_allowed: 200,
@@ -49,6 +68,13 @@ impl Default for MemoriesPanelState {
             show_import: false,
             import_source: "IMPORTED_CHATGPT".to_owned(),
             import_raw: String::new(),
+            projects: Vec::new(),
+            selected_project_id: None,
+            rules: Vec::new(),
+            new_rule_category: "BUSINESS_INVARIANT".to_owned(),
+            new_rule_title: String::new(),
+            new_rule_content: String::new(),
+            new_rule_priority: 20,
             status_line: None,
             error_line: None,
             rx: None,
@@ -86,6 +112,21 @@ impl MemoriesPanelState {
                     self.items = items;
                     self.enabled_count = enabled_count;
                     self.max_allowed = max_allowed;
+                    self.loading = false;
+                    self.error_line = None;
+                }
+                MemoryEvent::ProjectsLoaded(projs) => {
+                    if self.selected_project_id.is_none()
+                        && let Some(first) = projs.first()
+                    {
+                        self.selected_project_id = Some(first.id.clone());
+                    }
+                    self.projects = projs;
+                    self.loading = false;
+                    self.error_line = None;
+                }
+                MemoryEvent::RulesLoaded(rules) => {
+                    self.rules = rules;
                     self.loading = false;
                     self.error_line = None;
                 }
@@ -302,6 +343,174 @@ impl MemoriesPanelState {
             ctx.request_repaint();
         });
     }
+
+    pub fn load_projects_and_rules(
+        &mut self,
+        cfg: &PlatformSettings,
+        session: &StoredSession,
+        ctx: egui::Context,
+    ) {
+        self.loading = true;
+        self.error_line = None;
+        let api_url = cfg.api_base_url.clone();
+        let token = session.access_token.clone();
+        let current_pid = self.selected_project_id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                let projs = api.list_projects(&token)?.items;
+                let target_pid = current_pid.or_else(|| projs.first().map(|p| p.id.clone()));
+                let rules = if let Some(pid) = target_pid.as_deref() {
+                    api.list_project_rules(&token, pid).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok((projs, rules))
+            });
+            match res {
+                Ok((projs, rules)) => {
+                    let _ = tx.send(MemoryEvent::ProjectsLoaded(projs));
+                    let _ = tx.send(MemoryEvent::RulesLoaded(rules));
+                }
+                Err(err) => {
+                    let _ = tx.send(MemoryEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn create_rule_and_reload(
+        &mut self,
+        cfg: &PlatformSettings,
+        session: &StoredSession,
+        ctx: egui::Context,
+    ) {
+        let Some(pid) = self.selected_project_id.clone() else {
+            self.error_line = Some("Selecione um projeto primeiro.".to_owned());
+            return;
+        };
+        let title = self.new_rule_title.trim().to_owned();
+        let content = self.new_rule_content.trim().to_owned();
+        if title.is_empty() || content.is_empty() {
+            self.error_line = Some("Informe título e descrição da regra.".to_owned());
+            return;
+        }
+        let category = self.new_rule_category.clone();
+        let priority = self.new_rule_priority;
+        self.new_rule_title.clear();
+        self.new_rule_content.clear();
+        self.loading = true;
+        let api_url = cfg.api_base_url.clone();
+        let token = session.access_token.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                api.create_project_rule(
+                    &token,
+                    &pid,
+                    &CreateProjectRuleRequest {
+                        category,
+                        title,
+                        content,
+                        priority: Some(priority),
+                    },
+                )?;
+                api.list_project_rules(&token, &pid)
+            });
+            match res {
+                Ok(rules) => {
+                    let _ = tx.send(MemoryEvent::Notice(
+                        "Regra adicionada à Constituição do Projeto!".to_owned(),
+                    ));
+                    let _ = tx.send(MemoryEvent::RulesLoaded(rules));
+                }
+                Err(err) => {
+                    let _ = tx.send(MemoryEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn toggle_rule_and_reload(
+        &mut self,
+        cfg: &PlatformSettings,
+        session: &StoredSession,
+        rule_id: String,
+        next_enabled: bool,
+        ctx: egui::Context,
+    ) {
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        self.loading = true;
+        let api_url = cfg.api_base_url.clone();
+        let token = session.access_token.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                api.update_project_rule(
+                    &token,
+                    &pid,
+                    &rule_id,
+                    &UpdateProjectRuleRequest {
+                        category: None,
+                        title: None,
+                        content: None,
+                        priority: None,
+                        enabled: Some(next_enabled),
+                    },
+                )?;
+                api.list_project_rules(&token, &pid)
+            });
+            match res {
+                Ok(rules) => {
+                    let _ = tx.send(MemoryEvent::RulesLoaded(rules));
+                }
+                Err(err) => {
+                    let _ = tx.send(MemoryEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn delete_rule_and_reload(
+        &mut self,
+        cfg: &PlatformSettings,
+        session: &StoredSession,
+        rule_id: String,
+        ctx: egui::Context,
+    ) {
+        let Some(pid) = self.selected_project_id.clone() else {
+            return;
+        };
+        self.loading = true;
+        let api_url = cfg.api_base_url.clone();
+        let token = session.access_token.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                api.delete_project_rule(&token, &pid, &rule_id)?;
+                api.list_project_rules(&token, &pid)
+            });
+            match res {
+                Ok(rules) => {
+                    let _ = tx.send(MemoryEvent::Notice("Regra removida.".to_owned()));
+                    let _ = tx.send(MemoryEvent::RulesLoaded(rules));
+                }
+                Err(err) => {
+                    let _ = tx.send(MemoryEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -320,6 +529,36 @@ pub fn render_memories_tab(
         );
         return;
     };
+
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(
+                state.sub_view == MemorySubView::Memories,
+                RichText::new("Memórias Portáteis").small(),
+            )
+            .clicked()
+        {
+            state.sub_view = MemorySubView::Memories;
+        }
+        if ui
+            .selectable_label(
+                state.sub_view == MemorySubView::ProjectRules,
+                RichText::new("Constituição / Regras").small(),
+            )
+            .clicked()
+        {
+            state.sub_view = MemorySubView::ProjectRules;
+            if state.projects.is_empty() && !state.loading {
+                state.load_projects_and_rules(cfg, sess, ui.ctx().clone());
+            }
+        }
+    });
+    ui.separator();
+
+    if state.sub_view == MemorySubView::ProjectRules {
+        render_project_rules_subview(ui, state, sess, cfg, palette);
+        return;
+    }
 
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -490,5 +729,167 @@ pub fn render_memories_tab(
         state.toggle_and_reload(cfg, sess, id, next, ui.ctx().clone());
     } else if let Some(id) = delete_req {
         state.delete_and_reload(cfg, sess, id, ui.ctx().clone());
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_project_rules_subview(
+    ui: &mut egui::Ui,
+    state: &mut MemoriesPanelState,
+    sess: &StoredSession,
+    cfg: &PlatformSettings,
+    palette: ThemePalette,
+) {
+    let mut reload_rules = false;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!state.loading, egui::Button::new("Sincronizar").small())
+            .clicked()
+        {
+            reload_rules = true;
+        }
+        let selected_name = state
+            .selected_project_id
+            .as_deref()
+            .and_then(|id| state.projects.iter().find(|p| p.id == id))
+            .map_or_else(|| "Selecionar projeto".to_owned(), |p| p.name.clone());
+        egui::ComboBox::from_id_salt("cj_rules_proj_combo")
+            .selected_text(RichText::new(selected_name).small())
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                for p in &state.projects {
+                    let is_sel = state.selected_project_id.as_deref() == Some(p.id.as_str());
+                    if ui.selectable_label(is_sel, &p.name).clicked() {
+                        state.selected_project_id = Some(p.id.clone());
+                        reload_rules = true;
+                    }
+                }
+            });
+    });
+    if reload_rules {
+        state.load_projects_and_rules(cfg, sess, ui.ctx().clone());
+    }
+
+    if let Some(err) = &state.error_line {
+        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+    }
+    if let Some(msg) = &state.status_line {
+        ui.label(RichText::new(msg).small().color(to_color(palette.success)));
+    }
+
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(0.8, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Nova Regra de Negócio / Clean Code")
+                    .small()
+                    .strong(),
+            );
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("cj_new_rule_cat")
+                    .selected_text(&state.new_rule_category)
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        for cat in [
+                            "BUSINESS_INVARIANT",
+                            "ARCHITECTURE_RULE",
+                            "CLEAN_CODE",
+                            "DOMAIN_GLOSSARY",
+                            "SECURITY_POLICY",
+                            "FORBIDDEN_PATTERN",
+                        ] {
+                            ui.selectable_value(&mut state.new_rule_category, cat.to_owned(), cat);
+                        }
+                    });
+                ui.add(egui::DragValue::new(&mut state.new_rule_priority).range(1..=1000));
+            });
+            ui.add(
+                TextEdit::singleline(&mut state.new_rule_title)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Título da regra (ex.: Saldo nunca negativo)"),
+            );
+            ui.add(
+                TextEdit::multiline(&mut state.new_rule_content)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Descreva a regra/invariante que a IA deve sempre respeitar..."),
+            );
+            if ui
+                .add_enabled(!state.loading, egui::Button::new("Adicionar Regra").small())
+                .clicked()
+            {
+                state.create_rule_and_reload(cfg, sess, ui.ctx().clone());
+            }
+        });
+
+    ui.add_space(6.0);
+    let mut toggle_req: Option<(String, bool)> = None;
+    let mut delete_req: Option<String> = None;
+
+    ScrollArea::vertical()
+        .id_salt("cj_project_rules_list")
+        .show(ui, |ui| {
+            if state.rules.is_empty() {
+                ui.label(
+                    RichText::new("Nenhuma regra cadastrada neste projeto.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+            }
+            for rule in &state.rules {
+                Frame::new()
+                    .fill(to_color(palette.bg_elevated))
+                    .stroke(Stroke::new(0.8, to_color(palette.border)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("#{} [{}]", rule.priority, rule.category))
+                                    .small()
+                                    .monospace()
+                                    .color(to_color(palette.accent)),
+                            );
+                            ui.label(
+                                RichText::new(&rule.title)
+                                    .small()
+                                    .strong()
+                                    .color(to_color(palette.text_primary)),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(&rule.content)
+                                .small()
+                                .color(to_color(palette.text_muted)),
+                        );
+                        ui.horizontal(|ui| {
+                            let lbl = if rule.enabled { "Ativa" } else { "Pausada" };
+                            if ui.small_button(lbl).clicked() {
+                                toggle_req = Some((rule.id.clone(), !rule.enabled));
+                            }
+                            if ui
+                                .small_button(
+                                    RichText::new("Excluir")
+                                        .small()
+                                        .color(to_color(palette.danger)),
+                                )
+                                .clicked()
+                            {
+                                delete_req = Some(rule.id.clone());
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+
+    if let Some((id, next)) = toggle_req {
+        state.toggle_rule_and_reload(cfg, sess, id, next, ui.ctx().clone());
+    } else if let Some(id) = delete_req {
+        state.delete_rule_and_reload(cfg, sess, id, ui.ctx().clone());
     }
 }

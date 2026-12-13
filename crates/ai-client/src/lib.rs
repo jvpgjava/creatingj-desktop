@@ -6,11 +6,12 @@ pub mod storage;
 use creatingj_settings::validate_transport_url;
 use models::{
     AgentRunDetail, ConversationHistory, ConversationSummary, ConversationsPage,
-    CreateAgentRunRequest, CreateConversationRequest, CreateUserMemoryRequest, CurrentUser,
-    DecisionRequest, ImportUserMemoriesRequest, ImportUserMemoriesResponse, PasswordLoginRequest,
-    PasswordLoginResponse, PkceTokenRequest, ProblemDetail, ProjectsPage, RefreshTokenRequest,
-    RemoteTaskDetail, RemoteTasksResponse, SendMessageRequest, SseGenerationEvent,
-    TokenPairResponse, UpdateUserMemoryRequest, UserMemoriesResponse, UserMemoryDto,
+    CreateAgentRunRequest, CreateConversationRequest, CreateProjectRuleRequest,
+    CreateUserMemoryRequest, CurrentUser, DecisionRequest, ImportUserMemoriesRequest,
+    ImportUserMemoriesResponse, PasswordLoginRequest, PasswordLoginResponse, PkceTokenRequest,
+    ProblemDetail, ProjectRuleDto, ProjectsPage, RefreshTokenRequest, RemoteTaskDetail,
+    RemoteTasksResponse, SendMessageRequest, SseGenerationEvent, TokenPairResponse,
+    UpdateProjectRuleRequest, UpdateUserMemoryRequest, UserMemoriesResponse, UserMemoryDto,
 };
 use pkce::{CLIENT_ID, LoopbackCallbackServer, PkceChallenge, build_authorize_url};
 use serde::Serialize;
@@ -244,6 +245,66 @@ impl CreatingJApiClient {
 
     pub fn list_projects(&self, access_token: &str) -> Result<ProjectsPage, AiClientError> {
         self.get_json("/api/v1/projects?page=0&size=50", access_token)
+    }
+
+    pub fn list_project_rules(
+        &self,
+        access_token: &str,
+        project_id: &str,
+    ) -> Result<Vec<ProjectRuleDto>, AiClientError> {
+        self.get_json(&format!("/api/v1/projects/{project_id}/rules"), access_token)
+    }
+
+    pub fn create_project_rule(
+        &self,
+        access_token: &str,
+        project_id: &str,
+        req: &CreateProjectRuleRequest,
+    ) -> Result<ProjectRuleDto, AiClientError> {
+        self.post_json(
+            &format!("/api/v1/projects/{project_id}/rules"),
+            Some(access_token),
+            req,
+        )
+    }
+
+    pub fn update_project_rule(
+        &self,
+        access_token: &str,
+        project_id: &str,
+        rule_id: &str,
+        req: &UpdateProjectRuleRequest,
+    ) -> Result<ProjectRuleDto, AiClientError> {
+        let url = format!("{}/api/v1/projects/{project_id}/rules/{rule_id}", self.base_url);
+        let response = self
+            .agent
+            .patch(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .send_json(req)
+            .map_err(|e| AiClientError::Network(redact::redact_secrets(&e.to_string())))?;
+        decode_response(response)
+    }
+
+    pub fn delete_project_rule(
+        &self,
+        access_token: &str,
+        project_id: &str,
+        rule_id: &str,
+    ) -> Result<(), AiClientError> {
+        let url = format!("{}/api/v1/projects/{project_id}/rules/{rule_id}", self.base_url);
+        let response = self
+            .agent
+            .delete(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .call()
+            .map_err(|e| AiClientError::Network(redact::redact_secrets(&e.to_string())))?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = response.into_body().read_to_string().unwrap_or_default();
+        Err(parse_api_error(status, &body))
     }
 
     pub fn create_agent_run(

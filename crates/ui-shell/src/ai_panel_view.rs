@@ -1,7 +1,10 @@
 use crate::design_system::{ds_primary_button, ds_secondary_button, ds_status_dot};
 use crate::editor_view::OpenTab;
 use crate::to_color;
-use creatingj_ai_client::models::{ConversationSummary, CurrentUser};
+use creatingj_ai_client::models::{
+    ConversationSummary, CreateProjectRuleRequest, CreateUserMemoryRequest, CurrentUser,
+    ProjectSummary,
+};
 use creatingj_ai_client::redact::redact_secrets;
 use creatingj_ai_client::storage::{CredentialStore, OsKeyringStore, StoredSession};
 use creatingj_ai_client::{
@@ -51,14 +54,83 @@ pub struct ChatMessageItem {
     pub tokens: Option<i32>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LearnableChatSuggestion {
+    pub is_project_rule: bool,
+    pub label: String,
+    pub title: String,
+    pub content: String,
+}
+
+fn detect_learnable_suggestion(user_text: &str) -> Option<LearnableChatSuggestion> {
+    let trimmed = user_text.trim();
+    if trimmed.chars().count() < 18 {
+        return None;
+    }
+    let low = trimmed.to_lowercase();
+    let is_rule = [
+        "regra de negocio:",
+        "regra de negócio:",
+        "regra do projeto:",
+        "invariante:",
+        "aqui nunca podemos",
+        "nunca permita ",
+        "padrao do projeto:",
+        "padrão do projeto:",
+        "toda api deve",
+        "decisao arquitetural:",
+        "decisão arquitetural:",
+        "adr:",
+    ]
+    .iter()
+    .any(|tok| low.contains(tok));
+    let is_pref = [
+        "sempre use ",
+        "nunca use ",
+        "aqui nos usamos ",
+        "aqui nós usamos ",
+        "prefiro que voce ",
+        "prefiro que você ",
+        "lembre que ",
+        "a partir de agora ",
+        "estou aprendendo ",
+        "sou estagiario",
+        "sou estagiário",
+    ]
+    .iter()
+    .any(|tok| low.contains(tok));
+    if !is_rule && !is_pref {
+        return None;
+    }
+    let single: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title: String = if single.chars().count() > 72 {
+        format!("{}...", single.chars().take(69).collect::<String>())
+    } else {
+        single.clone()
+    };
+    let label = if is_rule {
+        format!("+ Salvar Regra do Projeto: \"{title}\"")
+    } else {
+        format!("+ Salvar Memória Portátil: \"{title}\"")
+    };
+    Some(LearnableChatSuggestion {
+        is_project_rule: is_rule,
+        label,
+        title,
+        content: single,
+    })
+}
+
+#[allow(clippy::large_enum_variant)]
 enum AiWorkerEvent {
     AuthReady {
         session: StoredSession,
         user: CurrentUser,
         conversations: Vec<ConversationSummary>,
+        projects: Vec<ProjectSummary>,
     },
     SignedOut,
-    ConversationsLoaded(Vec<ConversationSummary>),
+    ConversationsLoaded(Vec<ConversationSummary>, Vec<ProjectSummary>),
     HistoryLoaded {
         conversation_id: String,
         messages: Vec<ChatMessageItem>,
@@ -69,6 +141,7 @@ enum AiWorkerEvent {
     StreamFinished {
         total_tokens: Option<i32>,
     },
+    Notice(String),
     Error(String),
 }
 
@@ -81,8 +154,11 @@ pub struct AiPanelState {
     pub session: Option<StoredSession>,
     pub user: Option<CurrentUser>,
     pub conversations: Vec<ConversationSummary>,
+    pub projects: Vec<ProjectSummary>,
+    pub selected_project_id: Option<String>,
     pub active_conversation_id: Option<String>,
     pub messages: Vec<ChatMessageItem>,
+    pub learnable_suggestion: Option<LearnableChatSuggestion>,
     pub prompt_input: String,
     pub email_input: String,
     pub password_input: String,
@@ -103,8 +179,11 @@ impl Default for AiPanelState {
             session: None,
             user: None,
             conversations: Vec::new(),
+            projects: Vec::new(),
+            selected_project_id: None,
             active_conversation_id: None,
             messages: Vec::new(),
+            learnable_suggestion: None,
             prompt_input: String::new(),
             email_input: String::new(),
             password_input: String::new(),
@@ -153,11 +232,13 @@ impl AiPanelState {
                 session,
                 user,
                 conversations,
+                projects,
             } => {
                 self.status_line = format!("Conectado: {}", user.display_name);
                 self.session = Some(session);
                 self.user = Some(user);
                 self.conversations = conversations;
+                self.projects = projects;
                 self.busy_auth = false;
                 self.error_line = None;
             }
@@ -165,16 +246,20 @@ impl AiPanelState {
                 self.session = None;
                 self.user = None;
                 self.conversations.clear();
+                self.projects.clear();
+                self.selected_project_id = None;
                 self.active_conversation_id = None;
                 self.messages.clear();
+                self.learnable_suggestion = None;
                 self.busy_auth = false;
                 self.streaming = false;
                 "Desconectado.".clone_into(&mut self.status_line);
                 self.error_line = None;
             }
-            AiWorkerEvent::ConversationsLoaded(items) => {
+            AiWorkerEvent::ConversationsLoaded(items, projects) => {
                 self.conversations = items;
-                "Conversas sincronizadas.".clone_into(&mut self.status_line);
+                self.projects = projects;
+                "Conversas e projetos sincronizados.".clone_into(&mut self.status_line);
             }
             AiWorkerEvent::HistoryLoaded {
                 conversation_id,
@@ -209,6 +294,10 @@ impl AiPanelState {
                 self.cancel_flag = None;
                 "Pronto.".clone_into(&mut self.status_line);
             }
+            AiWorkerEvent::Notice(msg) => {
+                self.status_line = msg;
+                self.learnable_suggestion = None;
+            }
             AiWorkerEvent::Error(msg) => {
                 self.busy_auth = false;
                 self.streaming = false;
@@ -240,14 +329,18 @@ impl AiPanelState {
                 let convs = api
                     .list_conversations(&session.access_token)
                     .map_or_else(|_| Vec::new(), |p| p.items);
-                Ok((session, user, convs))
+                let projs = api
+                    .list_projects(&session.access_token)
+                    .map_or_else(|_| Vec::new(), |p| p.items);
+                Ok((session, user, convs, projs))
             });
             match result {
-                Ok((session, user, conversations)) => {
+                Ok((session, user, conversations, projects)) => {
                     let _ = tx.send(AiWorkerEvent::AuthReady {
                         session,
                         user,
                         conversations,
+                        projects,
                     });
                 }
                 Err(err) => {
@@ -280,14 +373,18 @@ impl AiPanelState {
                 let convs = api
                     .list_conversations(&session.access_token)
                     .map_or_else(|_| Vec::new(), |p| p.items);
-                Ok((session, user, convs))
+                let projs = api
+                    .list_projects(&session.access_token)
+                    .map_or_else(|_| Vec::new(), |p| p.items);
+                Ok((session, user, convs, projs))
             });
             match result {
-                Ok((session, user, conversations)) => {
+                Ok((session, user, conversations, projects)) => {
                     let _ = tx.send(AiWorkerEvent::AuthReady {
                         session,
                         user,
                         conversations,
+                        projects,
                     });
                 }
                 Err(err) => {
@@ -313,17 +410,21 @@ impl AiPanelState {
                     let convs = api
                         .list_conversations(&session.access_token)
                         .map_or_else(|_| Vec::new(), |p| p.items);
-                    Ok(Some((session, user, convs)))
+                    let projs = api
+                        .list_projects(&session.access_token)
+                        .map_or_else(|_| Vec::new(), |p| p.items);
+                    Ok(Some((session, user, convs, projs)))
                 } else {
                     Ok(None)
                 }
             });
             match result {
-                Ok(Some((session, user, conversations))) => {
+                Ok(Some((session, user, conversations, projects))) => {
                     let _ = tx.send(AiWorkerEvent::AuthReady {
                         session,
                         user,
                         conversations,
+                        projects,
                     });
                 }
                 Ok(None) => {
@@ -374,6 +475,7 @@ impl AiPanelState {
         self.prompt_input.clear();
         self.error_line = None;
         self.streaming = true;
+        self.learnable_suggestion = detect_learnable_suggestion(&prompt);
         "Recebendo resposta via SSE...".clone_into(&mut self.status_line);
         self.messages.push(ChatMessageItem {
             role: "USER".to_owned(),
@@ -399,6 +501,7 @@ impl AiPanelState {
         let api_url = cfg.api_base_url.clone();
         let existing_conv = self.active_conversation_id.clone();
         let mode_code = self.assistant_mode.api_code().to_owned();
+        let project_id = self.selected_project_id.clone();
 
         thread::spawn(move || {
             let res = CreatingJApiClient::new(&api_url).and_then(|api| {
@@ -425,7 +528,7 @@ impl AiPanelState {
                     &session.access_token,
                     &conv_id,
                     &effective,
-                    None,
+                    project_id.as_deref(),
                     Some(&mode_code),
                     &cancel,
                     |ev| {
@@ -528,11 +631,75 @@ impl AiPanelState {
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            let res = CreatingJApiClient::new(&api_url)
-                .and_then(|api| api.list_conversations(&session.access_token));
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                let convs = api.list_conversations(&session.access_token)?.items;
+                let projs = api
+                    .list_projects(&session.access_token)
+                    .map_or_else(|_| Vec::new(), |p| p.items);
+                Ok((convs, projs))
+            });
             match res {
-                Ok(page) => {
-                    let _ = tx.send(AiWorkerEvent::ConversationsLoaded(page.items));
+                Ok((convs, projs)) => {
+                    let _ = tx.send(AiWorkerEvent::ConversationsLoaded(convs, projs));
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_learnable_suggestion(
+        &mut self,
+        cfg: &PlatformSettings,
+        suggestion: LearnableChatSuggestion,
+        ctx: egui::Context,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let api_url = cfg.api_base_url.clone();
+        let project_id = self.selected_project_id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                if suggestion.is_project_rule
+                    && let Some(pid) = project_id.as_deref()
+                {
+                    api.create_project_rule(
+                        &session.access_token,
+                        pid,
+                        &CreateProjectRuleRequest {
+                            category: "BUSINESS_INVARIANT".to_owned(),
+                            title: suggestion.title,
+                            content: suggestion.content,
+                            priority: Some(20),
+                        },
+                    )?;
+                    Ok("Regra salva na Constituição do Projeto!".to_owned())
+                } else {
+                    api.create_memory(
+                        &session.access_token,
+                        &CreateUserMemoryRequest {
+                            category: if suggestion.is_project_rule {
+                                "PROJECT_FACT".to_owned()
+                            } else {
+                                "PREFERENCE".to_owned()
+                            },
+                            title: Some(suggestion.title),
+                            content: suggestion.content,
+                            source: "MANUAL".to_owned(),
+                            enabled: true,
+                        },
+                    )?;
+                    Ok("Salvo na Memória Portátil sincronizada!".to_owned())
+                }
+            });
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send(AiWorkerEvent::Notice(msg));
                 }
                 Err(err) => {
                     let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
@@ -646,6 +813,19 @@ pub fn render_ai_sidebar(
             for msg in &state.messages {
                 render_chat_bubble(ui, msg, palette);
                 ui.add_space(6.0);
+            }
+            if let Some(suggestion) = state.learnable_suggestion.clone() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ds_secondary_button(ui, &suggestion.label, !state.streaming, palette)
+                        .clicked()
+                    {
+                        state.save_learnable_suggestion(platform_cfg, suggestion, ui.ctx().clone());
+                    }
+                    if ui.small_button("X").clicked() {
+                        state.learnable_suggestion = None;
+                    }
+                });
             }
         });
 
@@ -850,6 +1030,7 @@ fn render_chat_bubble(ui: &mut egui::Ui, msg: &ChatMessageItem, palette: ThemePa
         });
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_ai_composer(
     ui: &mut egui::Ui,
     state: &mut AiPanelState,
@@ -900,6 +1081,37 @@ fn render_ai_composer(
                     }
                 }
             });
+            if !state.projects.is_empty() {
+                ui.add_space(2.0);
+                let active_proj_label = state
+                    .selected_project_id
+                    .as_deref()
+                    .and_then(|id| state.projects.iter().find(|p| p.id == id))
+                    .map_or_else(|| "Projeto: Geral (sem RAG)".to_owned(), |p| {
+                        format!("Projeto: {} (RAG+Regras)", p.name)
+                    });
+                egui::ComboBox::from_id_salt("cj_chat_project_select")
+                    .selected_text(RichText::new(active_proj_label).small())
+                    .width(ui.available_width().min(260.0))
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                state.selected_project_id.is_none(),
+                                "Geral (sem projeto)",
+                            )
+                            .clicked()
+                        {
+                            state.selected_project_id = None;
+                        }
+                        for p in &state.projects {
+                            let is_sel =
+                                state.selected_project_id.as_deref() == Some(p.id.as_str());
+                            if ui.selectable_label(is_sel, &p.name).clicked() {
+                                state.selected_project_id = Some(p.id.clone());
+                            }
+                        }
+                    });
+            }
             ui.add_space(3.0);
 
             let hint = match state.assistant_mode {
