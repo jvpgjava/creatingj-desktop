@@ -4,6 +4,7 @@ pub mod code_quality;
 pub mod database;
 pub mod devtools;
 pub mod docker_ports;
+pub mod evidence;
 pub mod log_analyzer;
 pub mod os_automation;
 pub mod perf_tester;
@@ -15,6 +16,11 @@ pub use arch_map::{ArchEdge, ArchNode, ArchitectureMap, analyze_workspace_archit
 pub use browser_e2e::{
     BrowserE2eReport, BrowserE2eStep, BrowserStepKind, BrowserStepTrace, build_ai_e2e_debug_prompt,
     build_locator_resolver_js, detect_installed_browser, run_browser_e2e_suite,
+};
+pub use evidence::{
+    AcceptanceCriterion, AcceptanceEvidencePack, AcceptanceStatus, GeneratedEvidenceResult,
+    criteria_from_browser_report, criteria_from_os_report, generate_acceptance_evidence_pdf,
+    open_path_in_os,
 };
 pub use os_automation::{
     OsActionKind, OsStepResult, OsTestReport, OsTestStep, OsWindowInfo, capture_screen_png,
@@ -404,5 +410,60 @@ mod tests {
         assert!(export_perf_report_json(&report).contains("Local Perf"));
         assert!(export_perf_report_csv(&report).contains("Local Perf"));
         assert!(build_ai_perf_analysis_prompt(&report).contains("p95="));
+    }
+
+    #[test]
+    fn generates_native_pdf_acceptance_evidence_with_embedded_screenshot() {
+        let dir = std::env::temp_dir().join(format!("cj_evidence_{}", new_uuid_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let img_path = dir.join("sample_screen.png");
+        let img = image::RgbImage::from_fn(320, 180, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 160])
+        });
+        img.save(&img_path).expect("save png");
+
+        let pack = AcceptanceEvidencePack {
+            story_id: "US-142".to_owned(),
+            title: "Login e Checkout PIX com validação".to_owned(),
+            environment: "Homologação".to_owned(),
+            tester: "João Grando".to_owned(),
+            criteria: vec![
+                AcceptanceCriterion {
+                    code: "CA-01".to_owned(),
+                    title: "Autenticação válida exibe dashboard".to_owned(),
+                    expected_behavior: "Ao informar credenciais válidas, exibe painel principal.".to_owned(),
+                    actual_notes: "Validado em 180 ms sem erros de console.".to_owned(),
+                    status: AcceptanceStatus::Passed,
+                    screenshot_path: Some(img_path),
+                    captured_at: "2026-12-13T12:30:00Z".to_owned(),
+                },
+                AcceptanceCriterion {
+                    code: "CA-02".to_owned(),
+                    title: "Bloqueia saldo insuficiente".to_owned(),
+                    expected_behavior: "Retorna HTTP 422 ProblemDetail.".to_owned(),
+                    actual_notes: "Pendente print final.".to_owned(),
+                    status: AcceptanceStatus::Pending,
+                    screenshot_path: None,
+                    captured_at: "2026-12-13T12:31:00Z".to_owned(),
+                },
+            ],
+        };
+
+        let out_dir = dir.join("saida_usuario");
+        let res = generate_acceptance_evidence_pdf(&pack, &out_dir).expect("generate pdf");
+        assert!(res.pdf_path.is_file());
+        assert_eq!(res.copied_screenshots, 1);
+        assert_eq!(res.total_criteria, 2);
+        assert_eq!(res.passed_criteria, 1);
+
+        let pdf_raw = fs::read(&res.pdf_path).expect("read pdf");
+        assert!(pdf_raw.starts_with(b"%PDF-1.4\n"));
+        let pdf_lossy = String::from_utf8_lossy(&pdf_raw);
+        assert!(pdf_lossy.contains("/Subtype /Image"));
+        assert!(pdf_lossy.contains("/Filter /DCTDecode"));
+        assert!(pdf_lossy.contains("xref"));
+        assert!(pdf_lossy.ends_with("%%EOF\n"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -209,6 +209,8 @@ pub struct StudioSettings {
     pub layout_mode: WorkspaceLayoutMode,
     #[serde(default)]
     pub recent_workspaces: Vec<String>,
+    #[serde(default)]
+    pub evidence_output_dir: String,
 }
 
 impl StudioSettings {
@@ -222,7 +224,24 @@ impl StudioSettings {
             show_bottom_panel: false,
             layout_mode: WorkspaceLayoutMode::Editor,
             recent_workspaces: Vec::new(),
+            evidence_output_dir: String::new(),
         }
+    }
+
+    pub fn resolved_evidence_dir(&self, workspace_root: Option<&Path>) -> PathBuf {
+        let custom = self.evidence_output_dir.trim();
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+        if let Some(root) = workspace_root {
+            return root.join(".creatingj").join("evidencias");
+        }
+        if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+            return PathBuf::from(home)
+                .join("Documents")
+                .join("CreatingJ-Evidencias");
+        }
+        env::temp_dir().join("creatingj-evidencias")
     }
 
     pub fn push_recent_workspace(&mut self, path: &Path) {

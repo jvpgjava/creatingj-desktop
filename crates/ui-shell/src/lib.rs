@@ -769,6 +769,14 @@ impl StudioShellApp {
                         Some("Abra um workspace para escanear as rotas do código.".to_owned());
                 }
             }
+            DevSuiteAction::SetEvidenceOutputDir(dir) => {
+                self.settings.evidence_output_dir = dir.display().to_string();
+                self.persist_settings();
+                self.status_notice = Some(format!(
+                    "Pasta de evidências (PDF) salva nas Configurações: {}",
+                    dir.display()
+                ));
+            }
         }
     }
 
@@ -2680,10 +2688,14 @@ impl StudioShellApp {
                                 .file_path()
                                 .map(|p| (p.to_path_buf(), t.editor.cursor_point().line + 1))
                         });
+                        let evidence_dir = self
+                            .settings
+                            .resolved_evidence_dir(workspace_root.as_deref());
                         if let Some(act) = render_dev_suite_workbench(
                             ui,
                             &mut self.dev_suite,
                             workspace_root.as_deref(),
+                            &evidence_dir,
                             current_file.as_ref().map(|(p, l)| (p.as_path(), *l)),
                             palette,
                         ) {

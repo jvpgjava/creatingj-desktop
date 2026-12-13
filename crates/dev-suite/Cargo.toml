@@ -12,6 +12,7 @@ workspace = true
 base64.workspace = true
 creatingj-http-client = { path = "../http-client" }
 getrandom.workspace = true
+image.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

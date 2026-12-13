@@ -1,26 +1,28 @@
 use crate::design_system::{ds_panel_tab, ds_primary_button, ds_secondary_button};
 use crate::to_color;
 use creatingj_dev_suite::{
-    ArchitectureMap, BookmarkItem, BrowserE2eReport, BrowserE2eStep, BrowserStepKind,
-    DbConnection, DbEngine, DbTableInfo, DiscoveredRoute, DockerContainer, DockerImage,
-    E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry, EnvEntryStatus, FreeDiffKind,
-    GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry, LogAnalysisReport, LogSeverity,
-    OsActionKind, OsTestReport, OsTestStep, OsWindowInfo, PerfTestConfig, PerfTestReport,
-    QueryResult, RenamePreviewHit, TodoItem, UpdateCheckResult, DEFAULT_UPDATE_MANIFEST_URL,
-    STUDIO_CURRENT_VERSION, analyze_logs_and_stacktraces, analyze_workspace_architecture,
-    apply_symbol_rename, base64_decode, base64_encode, build_ai_code_review_prompt,
-    build_ai_e2e_debug_prompt, build_ai_log_fix_prompt, build_ai_perf_analysis_prompt,
-    build_ai_sql_prompt, capture_screen_png, check_for_updates, checkout_github_pr,
-    compute_free_diff, decode_jwt, detect_github_repo, detect_installed_browser,
-    discover_code_routes, docker_compose_action, docker_container_action, docker_container_logs,
-    download_and_launch_update, execute_query, explain_cron, export_perf_report_csv,
-    export_perf_report_json, export_result_csv, export_result_json, fetch_github_issues,
-    fetch_github_prs, format_unix_iso, has_docker_compose, is_sensitive_env_key,
+    AcceptanceCriterion, AcceptanceEvidencePack, AcceptanceStatus, ArchitectureMap, BookmarkItem,
+    BrowserE2eReport, BrowserE2eStep, BrowserStepKind, DbConnection, DbEngine, DbTableInfo,
+    DiscoveredRoute, DockerContainer, DockerImage, E2eFlowReport, E2eFlowStep, E2eStepKind,
+    EnvDiffEntry, EnvEntryStatus, FreeDiffKind, GeneratedEvidenceResult, GitHubIssue, GitHubPr,
+    GitHubRepoSlug, LocalPortEntry, LogAnalysisReport, LogSeverity, OsActionKind, OsTestReport,
+    OsTestStep, OsWindowInfo, PerfTestConfig, PerfTestReport, QueryResult, RenamePreviewHit,
+    TodoItem, UpdateCheckResult, DEFAULT_UPDATE_MANIFEST_URL, STUDIO_CURRENT_VERSION,
+    analyze_logs_and_stacktraces, analyze_workspace_architecture, apply_symbol_rename,
+    base64_decode, base64_encode, build_ai_code_review_prompt, build_ai_e2e_debug_prompt,
+    build_ai_log_fix_prompt, build_ai_perf_analysis_prompt, build_ai_sql_prompt,
+    capture_screen_png, check_for_updates, checkout_github_pr, compute_free_diff,
+    criteria_from_browser_report, criteria_from_os_report, decode_jwt, detect_github_repo,
+    detect_installed_browser, discover_code_routes, docker_compose_action,
+    docker_container_action, docker_container_logs, download_and_launch_update, execute_query,
+    explain_cron, export_perf_report_csv, export_perf_report_json, export_result_csv,
+    export_result_json, fetch_github_issues, fetch_github_prs, format_unix_iso,
+    generate_acceptance_evidence_pdf, has_docker_compose, is_sensitive_env_key,
     kill_process_by_pid, list_docker_containers, list_docker_images, list_local_ports,
-    list_open_windows, list_tables, load_workspace_env_diff, new_uuid_v4, preview_symbol_rename,
-    run_browser_e2e_suite, run_e2e_flow, run_os_test_steps, run_performance_test,
-    save_workspace_env, scan_workspace_todos, sha256_hex, test_regex, unix_now_secs, url_decode,
-    url_encode,
+    list_open_windows, list_tables, load_workspace_env_diff, new_uuid_v4, open_path_in_os,
+    preview_symbol_rename, run_browser_e2e_suite, run_e2e_flow, run_os_test_steps,
+    run_performance_test, save_workspace_env, scan_workspace_todos, sha256_hex, test_regex,
+    unix_now_secs, url_decode, url_encode,
 };
 use creatingj_http_client::HttpMethod;
 use creatingj_settings::ThemePalette;
@@ -69,6 +71,7 @@ pub enum ProSubTab {
     E2e,
     BrowserE2e,
     OsTesting,
+    EvidencePdf,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +82,7 @@ pub enum DevSuiteAction {
     RefreshGit,
     TriggerAiCodeReview,
     ScanCodeRoutesToApiClient,
+    SetEvidenceOutputDir(PathBuf),
 }
 
 enum DevSuiteWorkerMsg {
@@ -103,6 +107,11 @@ enum DevSuiteWorkerMsg {
     OsTestDone(OsTestReport),
     OsScreenshotDone(Result<PathBuf, String>),
     PerfDone(Result<PerfTestReport, String>),
+    EvidencePdfDone(Result<GeneratedEvidenceResult, String>),
+    EvidenceCaptureDone {
+        criterion_idx: usize,
+        result: Result<PathBuf, String>,
+    },
     UpdateCheck(Result<UpdateCheckResult, String>),
     UpdateDownload(Result<PathBuf, String>),
 }
@@ -179,6 +188,10 @@ pub struct DevSuiteState {
     pub perf_report: Option<PerfTestReport>,
     pub perf_error: Option<String>,
     pub perf_cancel: Option<Arc<AtomicBool>>,
+    // 10. Acceptance Criteria Evidence PDF Pack
+    pub evidence_pack: AcceptanceEvidencePack,
+    pub evidence_result: Option<GeneratedEvidenceResult>,
+    pub evidence_error: Option<String>,
     pub discovered_routes: Vec<DiscoveredRoute>,
     pub route_filter: String,
     // 6. Log & Stacktrace Analyzer
@@ -269,6 +282,9 @@ impl Default for DevSuiteState {
             perf_report: None,
             perf_error: None,
             perf_cancel: None,
+            evidence_pack: AcceptanceEvidencePack::default(),
+            evidence_result: None,
+            evidence_error: None,
             discovered_routes: Vec::new(),
             route_filter: String::new(),
             log_input: String::new(),
@@ -492,6 +508,44 @@ impl DevSuiteState {
                             }
                         }
                     }
+                    DevSuiteWorkerMsg::EvidencePdfDone(res) => match res {
+                        Ok(generated) => {
+                            let msg = format!(
+                                "PDF de evidências gerado ({}/{} OK, {} print(s)): {}",
+                                generated.passed_criteria,
+                                generated.total_criteria,
+                                generated.copied_screenshots,
+                                generated.pdf_path.display()
+                            );
+                            self.evidence_result = Some(generated);
+                            self.evidence_error = None;
+                            Some(DevSuiteAction::Notice(msg))
+                        }
+                        Err(e) => {
+                            self.evidence_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Erro ao gerar PDF: {e}")))
+                        }
+                    },
+                    DevSuiteWorkerMsg::EvidenceCaptureDone {
+                        criterion_idx,
+                        result,
+                    } => match result {
+                        Ok(path) => {
+                            if let Some(c) = self.evidence_pack.criteria.get_mut(criterion_idx) {
+                                c.screenshot_path = Some(path.clone());
+                            }
+                            self.evidence_error = None;
+                            Some(DevSuiteAction::Notice(format!(
+                                "Print capturado para critério #{}: {}",
+                                criterion_idx + 1,
+                                path.display()
+                            )))
+                        }
+                        Err(e) => {
+                            self.evidence_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Erro captura print: {e}")))
+                        }
+                    },
                     DevSuiteWorkerMsg::UpdateCheck(res) => match res {
                         Ok(info) => {
                             let msg = if info.update_available {
@@ -832,6 +886,7 @@ pub fn render_dev_suite_workbench(
     ui: &mut egui::Ui,
     state: &mut DevSuiteState,
     workspace_root: Option<&Path>,
+    evidence_output_dir: &Path,
     current_file: Option<(&Path, usize)>,
     palette: ThemePalette,
 ) -> Option<DevSuiteAction> {
@@ -883,7 +938,14 @@ pub fn render_dev_suite_workbench(
             render_env_quality_workbench(ui, state, workspace_root, current_file, palette, &mut action);
         }
         DevSuiteSection::ProE2e => {
-            render_pro_e2e_workbench(ui, state, workspace_root, palette, &mut action);
+            render_pro_e2e_workbench(
+                ui,
+                state,
+                workspace_root,
+                evidence_output_dir,
+                palette,
+                &mut action,
+            );
         }
         DevSuiteSection::Performance => {
             render_performance_workbench(ui, state, palette, &mut action);
@@ -1665,6 +1727,7 @@ fn render_pro_e2e_workbench(
     ui: &mut egui::Ui,
     state: &mut DevSuiteState,
     workspace_root: Option<&Path>,
+    evidence_output_dir: &Path,
     palette: ThemePalette,
     action: &mut Option<DevSuiteAction>,
 ) {
@@ -1676,6 +1739,7 @@ fn render_pro_e2e_workbench(
             (ProSubTab::E2e, "E2E API / CLI"),
             (ProSubTab::BrowserE2e, "Browser E2E (Playwright)"),
             (ProSubTab::OsTesting, "Testes PC / SO"),
+            (ProSubTab::EvidencePdf, "Evidências (PDF)"),
         ] {
             if ds_panel_tab(ui, state.pro_tab == tab, lbl, palette).clicked() {
                 state.pro_tab = tab;
@@ -2074,6 +2138,9 @@ fn render_pro_e2e_workbench(
         }
         ProSubTab::OsTesting => {
             render_os_testing_subtab(ui, state, workspace_root, palette);
+        }
+        ProSubTab::EvidencePdf => {
+            render_evidence_pdf_subtab(ui, state, evidence_output_dir, palette, action);
         }
     }
 }
@@ -3196,5 +3263,251 @@ fn render_performance_workbench(
                     );
                 }
             });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Acceptance Criteria Evidence PDF Generator Subtab
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn render_evidence_pdf_subtab(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    evidence_output_dir: &Path,
+    palette: ThemePalette,
+    action: &mut Option<DevSuiteAction>,
+) {
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Pasta de destino (Configurações): {}",
+                        evidence_output_dir.display()
+                    ))
+                    .small()
+                    .color(to_color(palette.text_muted)),
+                );
+                if ds_secondary_button(ui, "Alterar Pasta...", true, palette).clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    *action = Some(DevSuiteAction::SetEvidenceOutputDir(dir));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("História/ID:");
+                ui.add(
+                    TextEdit::singleline(&mut state.evidence_pack.story_id)
+                        .desired_width(110.0)
+                        .hint_text("US-142"),
+                );
+                ui.label("Título:");
+                ui.add(
+                    TextEdit::singleline(&mut state.evidence_pack.title)
+                        .desired_width(240.0)
+                        .hint_text("Checkout PIX"),
+                );
+                ui.label("Ambiente:");
+                ui.add(
+                    TextEdit::singleline(&mut state.evidence_pack.environment)
+                        .desired_width(140.0)
+                        .hint_text("Homologação"),
+                );
+                ui.label("Responsável:");
+                ui.add(
+                    TextEdit::singleline(&mut state.evidence_pack.tester)
+                        .desired_width(140.0)
+                        .hint_text("QA / Dev"),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("+ Critério de Aceite").clicked() {
+                    let next_n = state.evidence_pack.criteria.len() + 1;
+                    state.evidence_pack.criteria.push(AcceptanceCriterion {
+                        code: format!("CA-{next_n:02}"),
+                        title: format!("Critério {next_n}"),
+                        ..AcceptanceCriterion::default()
+                    });
+                }
+                if ds_secondary_button(
+                    ui,
+                    "Importar do Browser E2E",
+                    state.browser_e2e_report.is_some(),
+                    palette,
+                )
+                .clicked()
+                    && let Some(rep) = &state.browser_e2e_report
+                {
+                    state.evidence_pack.criteria = criteria_from_browser_report(rep);
+                    *action = Some(DevSuiteAction::Notice(
+                        "Critérios e prints importados da última execução Browser E2E.".to_owned(),
+                    ));
+                }
+                if ds_secondary_button(
+                    ui,
+                    "Importar de Testes PC/SO",
+                    state.os_report.is_some(),
+                    palette,
+                )
+                .clicked()
+                    && let Some(rep) = &state.os_report
+                {
+                    state.evidence_pack.criteria = criteria_from_os_report(rep);
+                    *action = Some(DevSuiteAction::Notice(
+                        "Critérios e prints importados da última execução PC/SO.".to_owned(),
+                    ));
+                }
+                if ds_primary_button(
+                    ui,
+                    if state.busy {
+                        "Gerando PDF..."
+                    } else {
+                        "Gerar PDF de Evidências"
+                    },
+                    !state.busy && !state.evidence_pack.criteria.is_empty(),
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
+                    let pack = state.evidence_pack.clone();
+                    let out_dir = evidence_output_dir.to_path_buf();
+                    state.spawn_job(ui.ctx().clone(), move || {
+                        DevSuiteWorkerMsg::EvidencePdfDone(generate_acceptance_evidence_pdf(
+                            &pack, &out_dir,
+                        ))
+                    });
+                }
+            });
+        });
+
+    if let Some(err) = &state.evidence_error {
+        ui.add_space(4.0);
+        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+    }
+    if let Some(res) = state.evidence_result.clone() {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "PDF gerado ({}/{} OK · {} print(s)): {}",
+                    res.passed_criteria,
+                    res.total_criteria,
+                    res.copied_screenshots,
+                    res.pdf_path.display()
+                ))
+                .small()
+                .strong()
+                .color(to_color(palette.success)),
+            );
+            if ds_secondary_button(ui, "Abrir PDF", true, palette).clicked()
+                && let Err(e) = open_path_in_os(&res.pdf_path)
+            {
+                *action = Some(DevSuiteAction::Notice(e));
+            }
+            if ui.small_button("Abrir Pasta").clicked()
+                && let Err(e) = open_path_in_os(&res.folder_path)
+            {
+                *action = Some(DevSuiteAction::Notice(e));
+            }
+        });
+    }
+
+    ui.add_space(6.0);
+    let mut rm_idx = None;
+    let mut capture_idx: Option<(usize, String)> = None;
+    ScrollArea::vertical()
+        .id_salt("cj_evidence_pdf_scroll")
+        .show(ui, |ui| {
+            for (i, crit) in state.evidence_pack.criteria.iter_mut().enumerate() {
+                Frame::new()
+                    .fill(to_color(palette.bg_elevated))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut crit.code)
+                                    .desired_width(68.0)
+                                    .hint_text("CA-01"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut crit.title)
+                                    .desired_width(240.0)
+                                    .hint_text("Título do critério de aceite"),
+                            );
+                            egui::ComboBox::from_id_salt(("cj_ev_status", i))
+                                .selected_text(crit.status.label())
+                                .width(105.0)
+                                .show_ui(ui, |ui| {
+                                    for st in AcceptanceStatus::ALL {
+                                        ui.selectable_value(&mut crit.status, st, st.label());
+                                    }
+                                });
+                            if ui.small_button("Tirar Print da Tela").clicked() {
+                                capture_idx = Some((i, crit.code.clone()));
+                            }
+                            if ui.small_button("Anexar PNG...").clicked()
+                                && let Some(file) = rfd::FileDialog::new()
+                                    .add_filter("Imagens", &["png", "jpg", "jpeg"])
+                                    .pick_file()
+                            {
+                                crit.screenshot_path = Some(file);
+                            }
+                            if ui.small_button("X").clicked() {
+                                rm_idx = Some(i);
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut crit.expected_behavior)
+                                    .desired_width(300.0)
+                                    .hint_text("Comportamento esperado"),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut crit.actual_notes)
+                                    .desired_width(240.0)
+                                    .hint_text("Observações / resultado real"),
+                            );
+                        });
+                        let img_label = crit.screenshot_path.as_ref().map_or_else(
+                            || "Sem print anexado".to_owned(),
+                            |p| format!("Print anexado: {}", p.display()),
+                        );
+                        ui.label(
+                            RichText::new(img_label)
+                                .small()
+                                .color(to_color(if crit.screenshot_path.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.text_muted
+                                })),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+        });
+
+    if let Some((idx, code)) = capture_idx {
+        let dir = evidence_output_dir.join("_capturas_temp");
+        state.spawn_job(ui.ctx().clone(), move || {
+            DevSuiteWorkerMsg::EvidenceCaptureDone {
+                criterion_idx: idx,
+                result: capture_screen_png(&dir, &code),
+            }
+        });
+    }
+    if let Some(i) = rm_idx {
+        state.evidence_pack.criteria.remove(i);
     }
 }

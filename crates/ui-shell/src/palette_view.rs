@@ -1269,6 +1269,32 @@ fn render_settings_modal(
                 ui.checkbox(&mut settings.editor.format_on_save, "Formatar ao salvar");
             });
 
+            ui.separator();
+            ui.label(
+                RichText::new("Pasta de Evidências de Critérios de Aceite (PDF)")
+                    .strong()
+                    .small(),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut settings.evidence_output_dir)
+                        .desired_width(320.0)
+                        .hint_text("Padrão: <workspace>/.creatingj/evidencias"),
+                );
+                if ds_secondary_button(ui, "Escolher Pasta...", true, palette).clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    settings.evidence_output_dir = dir.display().to_string();
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Os prints das telas e o PDF de evidências serão salvos automaticamente nesta pasta.",
+                )
+                .small()
+                .color(to_color(palette.text_muted)),
+            );
+
             if let Some(err) = &state.settings_error {
                 ui.add_space(4.0);
                 ui.label(RichText::new(err).small().color(to_color(palette.danger)));

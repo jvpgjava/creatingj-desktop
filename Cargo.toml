@@ -43,7 +43,7 @@ cast_sign_loss = "allow"
 base64 = "0.23.1"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "x11", "wayland"] }
 getrandom = "0.4.3"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 keyring = "4.2.0"
 proptest = "1.6"
 regex = "1"
