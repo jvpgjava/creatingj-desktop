@@ -756,6 +756,19 @@ impl StudioShellApp {
                 self.status_notice = Some("PR carregado e status Git atualizado!".to_owned());
             }
             DevSuiteAction::TriggerAiCodeReview => self.trigger_ai_code_review(ctx),
+            DevSuiteAction::ScanCodeRoutesToApiClient => {
+                if let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) {
+                    let msg = self.http_state.import_routes_from_workspace(&root);
+                    self.settings.show_sidebar = true;
+                    self.sidebar_tab = SidebarTab::HttpClient;
+                    self.dev_suite.workbench_open = false;
+                    self.http_state.workbench_open = true;
+                    self.status_notice = Some(msg);
+                } else {
+                    self.status_notice =
+                        Some("Abra um workspace para escanear as rotas do código.".to_owned());
+                }
+            }
         }
     }
 
@@ -1295,6 +1308,19 @@ impl StudioShellApp {
                 self.http_state.workbench_open = false;
                 self.dev_suite.section = DevSuiteSection::ProE2e;
                 self.dev_suite.pro_tab = ProSubTab::E2e;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::ScanCodeRoutesToApiClient => {
+                self.handle_dev_suite_action(
+                    DevSuiteAction::ScanCodeRoutesToApiClient,
+                    ctx.clone(),
+                );
+            }
+            PaletteAction::FocusLogAnalyzer => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::LogAnalyzer;
                 self.dev_suite.workbench_open = true;
             }
             PaletteAction::TriggerAiCodeReview => {

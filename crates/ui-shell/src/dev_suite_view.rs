@@ -1,17 +1,19 @@
 use crate::design_system::{ds_panel_tab, ds_primary_button, ds_secondary_button};
 use crate::to_color;
 use creatingj_dev_suite::{
-    BookmarkItem, DbConnection, DbEngine, DbTableInfo, DockerContainer, DockerImage,
-    E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry, EnvEntryStatus, FreeDiffKind,
-    GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry, QueryResult, RenamePreviewHit, TodoItem,
+    BookmarkItem, DbConnection, DbEngine, DbTableInfo, DiscoveredRoute, DockerContainer,
+    DockerImage, E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry, EnvEntryStatus,
+    FreeDiffKind, GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry, LogAnalysisReport,
+    LogSeverity, QueryResult, RenamePreviewHit, TodoItem, analyze_logs_and_stacktraces,
     apply_symbol_rename, base64_decode, base64_encode, build_ai_code_review_prompt,
-    build_ai_sql_prompt, checkout_github_pr, compute_free_diff, decode_jwt, detect_github_repo,
-    docker_compose_action, docker_container_action, docker_container_logs, execute_query,
-    explain_cron, export_result_csv, export_result_json, fetch_github_issues, fetch_github_prs,
-    format_unix_iso, has_docker_compose, is_sensitive_env_key, kill_process_by_pid,
-    list_docker_containers, list_docker_images, list_local_ports, list_tables,
-    load_workspace_env_diff, new_uuid_v4, preview_symbol_rename, run_e2e_flow, save_workspace_env,
-    scan_workspace_todos, sha256_hex, test_regex, unix_now_secs, url_decode, url_encode,
+    build_ai_log_fix_prompt, build_ai_sql_prompt, checkout_github_pr, compute_free_diff,
+    decode_jwt, detect_github_repo, discover_code_routes, docker_compose_action,
+    docker_container_action, docker_container_logs, execute_query, explain_cron, export_result_csv,
+    export_result_json, fetch_github_issues, fetch_github_prs, format_unix_iso, has_docker_compose,
+    is_sensitive_env_key, kill_process_by_pid, list_docker_containers, list_docker_images,
+    list_local_ports, list_tables, load_workspace_env_diff, new_uuid_v4, preview_symbol_rename,
+    run_e2e_flow, save_workspace_env, scan_workspace_todos, sha256_hex, test_regex, unix_now_secs,
+    url_decode, url_encode,
 };
 use creatingj_http_client::HttpMethod;
 use creatingj_settings::ThemePalette;
@@ -27,6 +29,7 @@ pub enum DevSuiteSection {
     #[default]
     Database,
     DockerPorts,
+    LogAnalyzer,
     DevTools,
     EnvQuality,
     ProE2e,
@@ -45,6 +48,7 @@ pub enum DevToolsSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProSubTab {
     #[default]
+    CodeRoutes,
     Rename,
     GitHub,
     E2e,
@@ -57,6 +61,7 @@ pub enum DevSuiteAction {
     SendAiPrompt(String),
     RefreshGit,
     TriggerAiCodeReview,
+    ScanCodeRoutesToApiClient,
 }
 
 enum DevSuiteWorkerMsg {
@@ -136,6 +141,12 @@ pub struct DevSuiteState {
     pub gh_error: Option<String>,
     pub e2e_steps: Vec<E2eFlowStep>,
     pub e2e_report: Option<E2eFlowReport>,
+    pub discovered_routes: Vec<DiscoveredRoute>,
+    pub route_filter: String,
+    // 6. Log & Stacktrace Analyzer
+    pub log_input: String,
+    pub log_only_workspace_frames: bool,
+    pub log_report: Option<LogAnalysisReport>,
 }
 
 impl Default for DevSuiteState {
@@ -176,7 +187,7 @@ impl Default for DevSuiteState {
             todos: Vec::new(),
             todo_filter: String::new(),
             bookmarks: Vec::new(),
-            pro_tab: ProSubTab::Rename,
+            pro_tab: ProSubTab::CodeRoutes,
             rename_old: String::new(),
             rename_new: String::new(),
             rename_hits: Vec::new(),
@@ -187,6 +198,11 @@ impl Default for DevSuiteState {
             gh_error: None,
             e2e_steps: vec![E2eFlowStep::default()],
             e2e_report: None,
+            discovered_routes: Vec::new(),
+            route_filter: String::new(),
+            log_input: String::new(),
+            log_only_workspace_frames: false,
+            log_report: None,
         }
     }
 }
@@ -541,6 +557,11 @@ pub fn render_dev_suite_sidebar(
             "Containers, Compose e matar PID",
         ),
         (
+            DevSuiteSection::LogAnalyzer,
+            "Logs & Stacktraces",
+            "Agrupa erros + clique-para-o-código + IA",
+        ),
+        (
             DevSuiteSection::DevTools,
             "DevTools Offline",
             "JWT, Regex, Diff, Cron, Base64/Hash",
@@ -625,9 +646,10 @@ pub fn render_dev_suite_workbench(
                 for (sec, lbl) in [
                     (DevSuiteSection::Database, "Banco de Dados"),
                     (DevSuiteSection::DockerPorts, "Docker & Portas"),
+                    (DevSuiteSection::LogAnalyzer, "Logs & Stacktraces"),
                     (DevSuiteSection::DevTools, "DevTools"),
                     (DevSuiteSection::EnvQuality, ".env & Qualidade"),
-                    (DevSuiteSection::ProE2e, "Pro & E2E"),
+                    (DevSuiteSection::ProE2e, "Rotas, Pro & E2E"),
                 ] {
                     if ds_panel_tab(ui, state.section == sec, lbl, palette).clicked() {
                         state.section = sec;
@@ -646,6 +668,9 @@ pub fn render_dev_suite_workbench(
         DevSuiteSection::Database => render_database_workbench(ui, state, palette, &mut action),
         DevSuiteSection::DockerPorts => {
             render_docker_ports_workbench(ui, state, workspace_root, palette);
+        }
+        DevSuiteSection::LogAnalyzer => {
+            render_log_analyzer_workbench(ui, state, workspace_root, palette, &mut action);
         }
         DevSuiteSection::DevTools => render_devtools_workbench(ui, state, palette, &mut action),
         DevSuiteSection::EnvQuality => {
@@ -1433,6 +1458,7 @@ fn render_pro_e2e_workbench(
 ) {
     ui.horizontal_wrapped(|ui| {
         for (tab, lbl) in [
+            (ProSubTab::CodeRoutes, "Rotas do Código → API"),
             (ProSubTab::Rename, "Rename Symbol (Projeto)"),
             (ProSubTab::GitHub, "GitHub PRs & Issues"),
             (ProSubTab::E2e, "Runner E2E Integrado"),
@@ -1445,6 +1471,97 @@ fn render_pro_e2e_workbench(
     ui.separator();
 
     match state.pro_tab {
+        ProSubTab::CodeRoutes => {
+            ui.horizontal_wrapped(|ui| {
+                if ds_primary_button(
+                    ui,
+                    "Escanear Rotas do Workspace",
+                    workspace_root.is_some(),
+                    false,
+                    palette,
+                )
+                .clicked()
+                    && let Some(root) = workspace_root
+                {
+                    state.discovered_routes = discover_code_routes(root);
+                    *action = Some(DevSuiteAction::Notice(format!(
+                        "{} rota(s) detectadas no código.",
+                        state.discovered_routes.len()
+                    )));
+                }
+                if ds_secondary_button(
+                    ui,
+                    "Enviar Todas p/ API Client",
+                    workspace_root.is_some(),
+                    palette,
+                )
+                .clicked()
+                {
+                    *action = Some(DevSuiteAction::ScanCodeRoutesToApiClient);
+                }
+                ui.add(
+                    TextEdit::singleline(&mut state.route_filter)
+                        .desired_width(170.0)
+                        .hint_text("Filtrar rota ou framework..."),
+                );
+            });
+            ui.add_space(4.0);
+            let rf = state.route_filter.trim().to_ascii_lowercase();
+            ScrollArea::vertical()
+                .id_salt("cj_discovered_routes_scroll")
+                .show(ui, |ui| {
+                    if state.discovered_routes.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Detecta automaticamente rotas em Spring Boot, JAX-RS, Django/DRF, FastAPI, Flask, Express, Fastify, NestJS, Next.js, SvelteKit, Nuxt, Axum, Actix-Web, Rocket, Go (Gin/Echo/Fiber/Chi/net/http), ASP.NET Core, Laravel, Symfony, Rails e Phoenix.",
+                            )
+                            .small()
+                            .color(to_color(palette.text_muted)),
+                        );
+                        return;
+                    }
+                    for r in &state.discovered_routes {
+                        if !rf.is_empty()
+                            && !r.path.to_ascii_lowercase().contains(&rf)
+                            && !r.framework.to_ascii_lowercase().contains(&rf)
+                            && !r.method.as_str().to_ascii_lowercase().contains(&rf)
+                        {
+                            continue;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:<6}", r.method.as_str()))
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(to_color(palette.success)),
+                            );
+                            ui.label(RichText::new(&r.path).monospace().small().strong());
+                            ui.label(
+                                RichText::new(format!("[{}]", r.framework))
+                                    .small()
+                                    .color(to_color(palette.accent_secondary)),
+                            );
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!("{}:{}", r.rel_path, r.line))
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(palette.accent)),
+                                )
+                                .on_hover_text("Abrir handler no código")
+                                .clicked()
+                            {
+                                *action = Some(DevSuiteAction::OpenFileAtLine(
+                                    r.source_file.clone(),
+                                    r.line,
+                                ));
+                            }
+                        });
+                    }
+                });
+        }
         ProSubTab::Rename => {
             ui.horizontal_wrapped(|ui| {
                 ui.label("De:");
@@ -1739,6 +1856,170 @@ fn render_pro_e2e_workbench(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_log_analyzer_workbench(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    workspace_root: Option<&Path>,
+    palette: ThemePalette,
+    action: &mut Option<DevSuiteAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ds_primary_button(
+            ui,
+            "Analisar Logs & Stacktraces",
+            !state.log_input.trim().is_empty(),
+            false,
+            palette,
+        )
+        .clicked()
+        {
+            let rep = analyze_logs_and_stacktraces(&state.log_input, workspace_root);
+            let msg = format!(
+                "Analisado: {} grupo(s) de erro · {} frame(s) do seu projeto.",
+                rep.groups.len(),
+                rep.workspace_frames
+            );
+            state.log_report = Some(rep);
+            *action = Some(DevSuiteAction::Notice(msg));
+        }
+        if ui.small_button("Abrir .log...").clicked()
+            && let Some(p) = rfd::FileDialog::new()
+                .add_filter("Logs / Texto", &["log", "txt", "out"])
+                .pick_file()
+        {
+            match fs::read_to_string(&p) {
+                Ok(raw) => {
+                    state.log_input = raw;
+                    state.log_report =
+                        Some(analyze_logs_and_stacktraces(&state.log_input, workspace_root));
+                }
+                Err(e) => *action = Some(DevSuiteAction::Notice(format!("Erro ao ler log: {e}"))),
+            }
+        }
+        if !state.docker_logs.is_empty() && ui.small_button("Usar Logs do Docker").clicked() {
+            state.log_input.clone_from(&state.docker_logs);
+            state.log_report = Some(analyze_logs_and_stacktraces(&state.log_input, workspace_root));
+        }
+        ui.checkbox(
+            &mut state.log_only_workspace_frames,
+            "Apenas frames do meu projeto",
+        );
+    });
+
+    ui.add_space(4.0);
+    ui.add(
+        TextEdit::multiline(&mut state.log_input)
+            .code_editor()
+            .desired_rows(6)
+            .desired_width(ui.available_width())
+            .hint_text(
+                "Cole logs brutos de produção (Java/Spring, Python/Django, Node/TS, Rust, Go, C#, PHP, Nginx)...",
+            ),
+    );
+    ui.separator();
+
+    let Some(report) = &state.log_report else {
+        ui.label(
+            RichText::new(
+                "Cole qualquer stacktrace ou log acima e clique em 'Analisar' para agrupar erros repetidos, clicar nos frames do seu código e corrigir com IA.",
+            )
+            .small()
+            .color(to_color(palette.text_muted)),
+        );
+        return;
+    };
+
+    ui.label(
+        RichText::new(format!(
+            "{} linhas analisadas · {} grupo(s) únicos · {} frame(s) resolvidos no seu workspace",
+            report.total_lines,
+            report.groups.len(),
+            report.workspace_frames
+        ))
+        .small()
+        .strong()
+        .color(to_color(palette.accent)),
+    );
+    ui.add_space(4.0);
+
+    ScrollArea::vertical()
+        .id_salt("cj_log_analyzer_groups")
+        .show(ui, |ui| {
+            for grp in &report.groups {
+                let sev_col = match grp.severity {
+                    LogSeverity::Fatal | LogSeverity::Error => to_color(palette.danger),
+                    LogSeverity::Warn => to_color(palette.accent_secondary),
+                };
+                Frame::new()
+                    .fill(to_color(palette.bg_panel))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(grp.severity.label())
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(sev_col),
+                            );
+                            ui.label(
+                                RichText::new(format!("×{}", grp.count))
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(to_color(palette.accent)),
+                            );
+                            ui.label(RichText::new(&grp.sample_message).small().strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ds_secondary_button(ui, "Corrigir com IA", true, palette)
+                                    .clicked()
+                                {
+                                    let prompt = build_ai_log_fix_prompt(grp);
+                                    *action = Some(DevSuiteAction::SendAiPrompt(prompt));
+                                }
+                            });
+                        });
+                        for f in &grp.frames {
+                            if state.log_only_workspace_frames && !f.in_workspace {
+                                continue;
+                            }
+                            if let Some(resolved) = &f.resolved_path {
+                                let label = f.rel_path.as_deref().unwrap_or(&f.file_hint);
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(format!("  ▶ {label}:{}  (seu projeto)", f.line))
+                                            .monospace()
+                                            .small()
+                                            .strong()
+                                            .color(to_color(palette.success)),
+                                    )
+                                    .on_hover_text(&f.raw_line)
+                                    .clicked()
+                                {
+                                    *action = Some(DevSuiteAction::OpenFileAtLine(
+                                        resolved.clone(),
+                                        f.line,
+                                    ));
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("    {}:{}", f.file_hint, f.line))
+                                        .monospace()
+                                        .small()
+                                        .color(to_color(palette.text_muted)),
+                                );
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        });
 }
 
 pub fn build_review_prompt_helper(branch: &str, origin: Option<&str>, diff: &str) -> String {

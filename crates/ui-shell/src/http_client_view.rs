@@ -2,6 +2,7 @@ use crate::design_system::{
     SmallIcon, ds_panel_tab, ds_primary_button, ds_secondary_button, ds_small_icon_button,
 };
 use crate::to_color;
+use creatingj_dev_suite::discover_code_routes;
 use creatingj_http_client::{
     ApiEnvironment, ApiRequest, AuthConfig, BodyKind, BruAssertion, CollectionRunOptions,
     CollectionRunReport, CookieEntry, CookieJar, HttpExecutionResponse, HttpMethod, KeyValueItem,
@@ -295,6 +296,35 @@ impl HttpClientState {
         format!(
             "OpenAPI '{}' importada: {count} endpoint(s) prontos (salve ou use no workspace).",
             imported.title
+        )
+    }
+
+    pub fn import_routes_from_workspace(&mut self, root: &Path) -> String {
+        let discovered = discover_code_routes(root);
+        if discovered.is_empty() {
+            return "Nenhuma rota HTTP detectada automaticamente neste workspace.".to_owned();
+        }
+        let mut fws = BTreeSet::new();
+        let mut reqs = Vec::with_capacity(discovered.len());
+        for (idx, r) in discovered.into_iter().enumerate() {
+            fws.insert(r.framework.clone());
+            reqs.push(r.to_api_request(idx + 1));
+        }
+        let count = reqs.len();
+        if !self.merged_env_vars().contains_key("baseUrl") {
+            self.apply_captured_vars(&[("baseUrl".to_owned(), "http://localhost:8080".to_owned())]);
+        }
+        for mut req in reqs {
+            let _ = save_request(root, &mut req);
+        }
+        self.refresh_workspace(root);
+        if let Some(first) = self.collection_requests.first().cloned() {
+            self.open_request_in_tab(first);
+        }
+        let fw_list: Vec<String> = fws.into_iter().collect();
+        format!(
+            "{count} rota(s) descobertas no código ({}) e importadas para o API Client!",
+            fw_list.join(", ")
         )
     }
 
@@ -761,6 +791,23 @@ pub fn render_http_sidebar(
         {
             state.show_openapi_import = !state.show_openapi_import;
             state.show_curl_import = false;
+        }
+        if ui
+            .add_enabled(
+                workspace_root.is_some(),
+                egui::Button::new(
+                    RichText::new("Escanear Código")
+                        .small()
+                        .color(to_color(palette.success)),
+                ),
+            )
+            .on_hover_text(
+                "Auto-descobrir rotas HTTP direto do código (Spring, Django, FastAPI, Express, NestJS, Next.js, Axum, Go, ASP.NET, Laravel, Rails...)",
+            )
+            .clicked()
+            && let Some(root) = workspace_root
+        {
+            notice = Some(state.import_routes_from_workspace(root));
         }
     });
 

@@ -2,7 +2,9 @@ pub mod code_quality;
 pub mod database;
 pub mod devtools;
 pub mod docker_ports;
+pub mod log_analyzer;
 pub mod pro_ide;
+pub mod route_discovery;
 
 pub use code_quality::{
     BookmarkItem, EnvDiffEntry, EnvEntryStatus, TodoItem, build_ai_code_review_prompt,
@@ -22,12 +24,17 @@ pub use docker_ports::{
     docker_container_logs, has_docker_compose, kill_process_by_pid, list_docker_containers,
     list_docker_images, list_local_ports,
 };
+pub use log_analyzer::{
+    ErrorGroup, LogAnalysisReport, LogSeverity, StackFrameHit, analyze_logs_and_stacktraces,
+    build_ai_log_fix_prompt,
+};
 pub use pro_ide::{
     E2eFlowReport, E2eFlowStep, E2eStepKind, E2eStepResult, GitHubIssue, GitHubPr, GitHubRepoSlug,
     RenameApplySummary, RenamePreviewHit, apply_symbol_rename, checkout_github_pr,
     detect_github_repo, fetch_github_issues, fetch_github_prs, parse_github_remote_url,
     preview_symbol_rename, run_e2e_flow,
 };
+pub use route_discovery::{DiscoveredRoute, discover_code_routes};
 
 #[cfg(test)]
 mod tests {
@@ -148,5 +155,106 @@ mod tests {
         assert_eq!(report.results.len(), 1);
         assert!(report.results[0].passed);
         assert_eq!(report.captured_vars.get("tok").map(String::as_str), Some("e2e-ok"));
+    }
+
+    #[test]
+    fn discovers_routes_across_all_major_languages_and_frameworks() {
+        let dir = std::env::temp_dir().join(format!("cj_routes_{}", new_uuid_v4()));
+        fs::create_dir_all(dir.join("java")).expect("mkdir");
+        fs::create_dir_all(dir.join("py")).expect("mkdir");
+        fs::create_dir_all(dir.join("ts/app/api/orders/[id]")).expect("mkdir");
+        fs::create_dir_all(dir.join("rs")).expect("mkdir");
+        fs::create_dir_all(dir.join("go")).expect("mkdir");
+        fs::create_dir_all(dir.join("cs")).expect("mkdir");
+        fs::create_dir_all(dir.join("php")).expect("mkdir");
+        fs::create_dir_all(dir.join("rb")).expect("mkdir");
+
+        fs::write(
+            dir.join("java/UserController.java"),
+            "@RequestMapping(\"/api/v1/users\")\nclass UserController {\n  @GetMapping(\"/{id}\")\n  void get() {}\n  @PostMapping\n  void create() {}\n}\n",
+        )
+        .expect("java");
+        fs::write(
+            dir.join("py/items.py"),
+            "router = APIRouter(prefix=\"/items\")\n@router.get(\"/{item_id}\")\ndef read(): pass\n",
+        )
+        .expect("py");
+        fs::write(
+            dir.join("ts/app/api/orders/[id]/route.ts"),
+            "export async function GET() {}\nexport async function DELETE() {}\n",
+        )
+        .expect("next");
+        fs::write(
+            dir.join("rs/main.rs"),
+            "Router::new().route(\"/health\", get(ok).post(ping));\n",
+        )
+        .expect("rs");
+        fs::write(
+            dir.join("go/server.go"),
+            "import \"github.com/gin-gonic/gin\"\nr.GET(\"/metrics\", h)\n",
+        )
+        .expect("go");
+        fs::write(
+            dir.join("cs/ProductsController.cs"),
+            "[Route(\"api/[controller]\")]\npublic class ProductsController {\n  [HttpPut(\"{id}\")]\n  public void Update() {}\n}\n",
+        )
+        .expect("cs");
+        fs::write(
+            dir.join("php/api.php"),
+            "Route::patch('/billing/{id}', [BillingCtrl::class, 'update']);\n",
+        )
+        .expect("php");
+        fs::write(dir.join("rb/routes.rb"), "get '/status', to: 'home#status'\n").expect("rb");
+
+        let routes = discover_code_routes(&dir);
+        let paths: Vec<(String, String)> = routes
+            .iter()
+            .map(|r| (r.method.as_str().to_owned(), r.to_api_request(1).url))
+            .collect();
+        assert!(paths.iter().any(|(m, u)| m == "GET" && u == "{{baseUrl}}/api/v1/users/{{id}}"));
+        assert!(paths.iter().any(|(m, u)| m == "POST" && u == "{{baseUrl}}/api/v1/users"));
+        assert!(paths.iter().any(|(m, u)| m == "GET" && u == "{{baseUrl}}/items/{{item_id}}"));
+        assert!(paths.iter().any(|(m, u)| m == "DELETE" && u == "{{baseUrl}}/api/orders/{{id}}"));
+        assert!(paths.iter().any(|(m, u)| m == "POST" && u == "{{baseUrl}}/health"));
+        assert!(paths.iter().any(|(m, u)| m == "GET" && u == "{{baseUrl}}/metrics"));
+        assert!(paths.iter().any(|(m, u)| m == "PUT" && u == "{{baseUrl}}/api/products/{{id}}"));
+        assert!(paths.iter().any(|(m, u)| m == "PATCH" && u == "{{baseUrl}}/billing/{{id}}"));
+        assert!(paths.iter().any(|(m, u)| m == "GET" && u == "{{baseUrl}}/status"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyzes_and_groups_logs_and_resolves_workspace_frames() {
+        let dir = std::env::temp_dir().join(format!("cj_logs_{}", new_uuid_v4()));
+        fs::create_dir_all(dir.join("src")).expect("mkdir");
+        fs::write(
+            dir.join("src/OrderService.java"),
+            "class OrderService {\n  void charge() {\n    throw new NullPointerException();\n  }\n}\n",
+        )
+        .expect("java");
+
+        let raw_logs = "\
+2026-12-13T01:00:01Z ERROR NullPointerException: order 12345 failed
+    at com.app.OrderService.charge(OrderService.java:3)
+    at org.springframework.web.DispatcherServlet.doService(DispatcherServlet.java:912)
+2026-12-13T01:00:05Z ERROR NullPointerException: order 98765 failed
+    at com.app.OrderService.charge(OrderService.java:3)
+";
+        let report = analyze_logs_and_stacktraces(raw_logs, Some(&dir));
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].count, 2);
+        assert!(report.workspace_frames >= 1);
+        let ws_frame = report.groups[0]
+            .frames
+            .iter()
+            .find(|f| f.in_workspace)
+            .expect("workspace frame");
+        assert_eq!(ws_frame.line, 3);
+        let prompt = build_ai_log_fix_prompt(&report.groups[0]);
+        assert!(prompt.contains("OrderService.java:3"));
+        assert!(prompt.contains("throw new NullPointerException"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

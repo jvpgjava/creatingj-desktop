@@ -86,6 +86,8 @@ pub enum PaletteAction {
     FocusRenameSymbol,
     FocusGitHubPrs,
     FocusE2eRunner,
+    ScanCodeRoutesToApiClient,
+    FocusLogAnalyzer,
     TriggerAiCodeReview,
 }
 
@@ -205,6 +207,18 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Testes E2E: Runner Integrado (API + Web Smoke + CLI)",
         shortcut: "",
         action: || PaletteAction::FocusE2eRunner,
+    },
+    PaletteCommand {
+        id: "api:scan-code-routes",
+        label: "API Client: Escanear Rotas do Código Automaticamente (Qualquer Framework)",
+        shortcut: "",
+        action: || PaletteAction::ScanCodeRoutesToApiClient,
+    },
+    PaletteCommand {
+        id: "logs:analyze-stacktrace",
+        label: "Logs & Stacktraces: Analisar Erros com Clique-para-o-Código e IA",
+        shortcut: "",
+        action: || PaletteAction::FocusLogAnalyzer,
     },
     PaletteCommand {
         id: "ai:code-review-diff",
