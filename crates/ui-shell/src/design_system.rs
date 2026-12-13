@@ -16,6 +16,8 @@ pub enum RailIcon {
     Search,
     Git,
     HttpClient,
+    Database,
+    DevSuite,
     Debug,
     Terminal,
     Ai,
@@ -1077,6 +1079,22 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.line_segment([pos2(c.x, c.y - 6.0), pos2(c.x, c.y + 6.0)], s);
             p.line_segment([pos2(c.x - 4.4, c.y - 3.0), pos2(c.x + 4.4, c.y - 3.0)], s);
             p.line_segment([pos2(c.x - 4.4, c.y + 3.0), pos2(c.x + 4.4, c.y + 3.0)], s);
+        }
+        RailIcon::Database => {
+            // Stacked database cylinder icon
+            let top = Rect::from_center_size(pos2(c.x, c.y - 4.2), vec2(11.0, 3.8));
+            p.rect_stroke(top, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.line_segment([pos2(c.x - 5.5, c.y - 2.3), pos2(c.x - 5.5, c.y + 5.2)], s);
+            p.line_segment([pos2(c.x + 5.5, c.y - 2.3), pos2(c.x + 5.5, c.y + 5.2)], s);
+            p.line_segment([pos2(c.x - 5.5, c.y + 1.4), pos2(c.x + 5.5, c.y + 1.4)], s);
+            p.line_segment([pos2(c.x - 5.5, c.y + 5.2), pos2(c.x + 5.5, c.y + 5.2)], s);
+        }
+        RailIcon::DevSuite => {
+            // 2x2 modular toolkit grid icon
+            for (dx, dy) in [(-3.4, -3.4), (3.4, -3.4), (-3.4, 3.4), (3.4, 3.4)] {
+                let r = Rect::from_center_size(pos2(c.x + dx, c.y + dy), vec2(5.0, 5.0));
+                p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Inside);
+            }
         }
         RailIcon::Debug => {
             p.circle_stroke(c, 6.2, s);

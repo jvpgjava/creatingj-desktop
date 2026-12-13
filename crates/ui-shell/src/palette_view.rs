@@ -79,6 +79,14 @@ pub enum PaletteAction {
     FocusSidebarGit,
     FocusSidebarOutline,
     FocusSidebarHttp,
+    FocusDatabase,
+    FocusDockerPorts,
+    FocusDevTools,
+    FocusEnvQuality,
+    FocusRenameSymbol,
+    FocusGitHubPrs,
+    FocusE2eRunner,
+    TriggerAiCodeReview,
 }
 
 #[derive(Default)]
@@ -152,9 +160,57 @@ const COMMANDS: &[PaletteCommand] = &[
     },
     PaletteCommand {
         id: "http:open-api-client",
-        label: "API Client: Abrir Coleções, Ambientes e Requisições HTTP",
+        label: "API Client: Abrir Coleções, Ambientes, OpenAPI e WebSocket/SSE",
         shortcut: "",
         action: || PaletteAction::FocusSidebarHttp,
+    },
+    PaletteCommand {
+        id: "db:open-database",
+        label: "Banco de Dados: PostgreSQL, SQLite, Redis e MySQL",
+        shortcut: "",
+        action: || PaletteAction::FocusDatabase,
+    },
+    PaletteCommand {
+        id: "docker:open-containers-ports",
+        label: "Docker & Portas: Containers, Compose e Matar Processo em Porta",
+        shortcut: "",
+        action: || PaletteAction::FocusDockerPorts,
+    },
+    PaletteCommand {
+        id: "devtools:open-offline",
+        label: "DevTools Offline: JWT, Regex, Diff JSON, Base64/Hash/UUID e Cron",
+        shortcut: "",
+        action: || PaletteAction::FocusDevTools,
+    },
+    PaletteCommand {
+        id: "quality:open-env-todos",
+        label: "Qualidade: Editor Visual .env vs .env.example, TODOs e Bookmarks",
+        shortcut: "",
+        action: || PaletteAction::FocusEnvQuality,
+    },
+    PaletteCommand {
+        id: "refactor:rename-symbol",
+        label: "Refatoração: Renomear Símbolo em Todo o Projeto",
+        shortcut: "",
+        action: || PaletteAction::FocusRenameSymbol,
+    },
+    PaletteCommand {
+        id: "github:open-prs",
+        label: "GitHub: Pull Requests & Issues (Checkout em 1 clique)",
+        shortcut: "",
+        action: || PaletteAction::FocusGitHubPrs,
+    },
+    PaletteCommand {
+        id: "e2e:open-runner",
+        label: "Testes E2E: Runner Integrado (API + Web Smoke + CLI)",
+        shortcut: "",
+        action: || PaletteAction::FocusE2eRunner,
+    },
+    PaletteCommand {
+        id: "ai:code-review-diff",
+        label: "IA: Code Review Pré-Commit do Diff contra Branch de Origem",
+        shortcut: "",
+        action: || PaletteAction::TriggerAiCodeReview,
     },
     PaletteCommand {
         id: "file:new",

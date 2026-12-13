@@ -2,6 +2,7 @@ mod agent_panel_view;
 mod ai_panel_view;
 mod debug_view;
 mod design_system;
+mod dev_suite_view;
 mod editor_tools;
 mod editor_view;
 mod git_terminal_view;
@@ -49,6 +50,10 @@ use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, RichText,
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
+use dev_suite_view::{
+    DevSuiteAction, DevSuiteSection, DevSuiteState, ProSubTab, build_review_prompt_helper,
+    render_database_sidebar, render_dev_suite_sidebar, render_dev_suite_workbench,
+};
 use git_terminal_view::{
     GitUiAction, GitUiState, TerminalUiAction, render_colored_diff, render_git_tab,
     render_terminal_tab,
@@ -79,6 +84,8 @@ pub enum SidebarTab {
     Search,
     Git,
     HttpClient,
+    Database,
+    DevSuite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +161,7 @@ pub struct StudioShellApp {
     right_tab: RightPanelTab,
     git_state: GitUiState,
     http_state: HttpClientState,
+    dev_suite: DevSuiteState,
     terminals: Vec<TerminalTab>,
     active_terminal: usize,
     next_terminal_id: u64,
@@ -199,6 +207,7 @@ impl StudioShellApp {
             right_tab: RightPanelTab::Chat,
             git_state: GitUiState::default(),
             http_state: HttpClientState::default(),
+            dev_suite: DevSuiteState::default(),
             terminals: vec![TerminalTab {
                 id: 1,
                 title: "Terminal 1".to_owned(),
@@ -295,6 +304,7 @@ impl StudioShellApp {
                 self.debug_state.refresh_configs(tree.root(), None);
                 self.git_state.refresh(tree.root());
                 self.http_state.refresh_workspace(tree.root());
+                self.dev_suite.refresh_workspace_metadata(tree.root());
                 self.settings.push_recent_workspace(tree.root());
                 if let Some(cfg_path) = default_settings_path() {
                     let _ = self.settings.save_atomic(&cfg_path);
@@ -671,6 +681,10 @@ impl StudioShellApp {
         let prompt = format!(
             "Analise o erro abaixo, explique a causa raiz em português do Brasil e proponha a correção exata:\n\n```\n{safe_err}\n```"
         );
+        self.send_prompt_to_ai(prompt, "Erro enviado para a CreatingJ IA.", ctx);
+    }
+
+    fn send_prompt_to_ai(&mut self, prompt: String, sent_notice: &str, ctx: egui::Context) {
         self.settings.show_ai_panel = true;
         self.right_tab = RightPanelTab::Chat;
         if self.ai_state.user.is_some() {
@@ -685,11 +699,63 @@ impl StudioShellApp {
             self.ai_state.prompt_input = prompt;
             self.ai_state
                 .trigger_send(&self.settings.platform, context_payload, ctx);
-            self.status_notice = Some("Erro enviado para a CreatingJ IA.".to_owned());
+            self.status_notice = Some(sent_notice.to_owned());
         } else {
             self.ai_state.prompt_input = prompt;
+            self.status_notice = Some(
+                "Prompt preparado! Entre na sua conta CreatingJ no painel à direita para enviar."
+                    .to_owned(),
+            );
+        }
+    }
+
+    fn trigger_ai_code_review(&mut self, ctx: egui::Context) {
+        let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) else {
             self.status_notice =
-                Some("Entre na sua conta CreatingJ no painel à direita para diagnosticar o erro.".to_owned());
+                Some("Abra um repositório Git para rodar o AI Code Review.".to_owned());
+            return;
+        };
+        let branch = self
+            .git_state
+            .summary
+            .as_ref()
+            .map_or_else(|| "HEAD".to_owned(), |s| s.branch.clone());
+        let origin = self
+            .git_state
+            .summary
+            .as_ref()
+            .and_then(|s| s.origin.parent_branch.clone());
+        let target_ref = origin.as_deref().unwrap_or("HEAD");
+        let diff_raw = creatingj_git_client::diff_against_branch(&root, target_ref)
+            .unwrap_or_default();
+        if diff_raw.trim().is_empty() {
+            self.status_notice =
+                Some("Nenhuma alteração no diff para revisar neste momento.".to_owned());
+            return;
+        }
+        let safe_diff = redact_secrets(&diff_raw);
+        let prompt = build_review_prompt_helper(&branch, origin.as_deref(), &safe_diff);
+        self.send_prompt_to_ai(prompt, "Diff enviado para AI Code Review!", ctx);
+    }
+
+    fn handle_dev_suite_action(&mut self, action: DevSuiteAction, ctx: egui::Context) {
+        match action {
+            DevSuiteAction::Notice(msg) => self.status_notice = Some(msg),
+            DevSuiteAction::OpenFileAtLine(path, line) => {
+                self.dev_suite.workbench_open = false;
+                self.http_state.workbench_open = false;
+                self.open_file_at(path, Some(line.saturating_sub(1)), Some(0));
+            }
+            DevSuiteAction::SendAiPrompt(prompt) => {
+                self.send_prompt_to_ai(prompt, "Solicitação enviada para a CreatingJ IA.", ctx);
+            }
+            DevSuiteAction::RefreshGit => {
+                if let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) {
+                    self.git_state.refresh(&root);
+                }
+                self.status_notice = Some("PR carregado e status Git atualizado!".to_owned());
+            }
+            DevSuiteAction::TriggerAiCodeReview => self.trigger_ai_code_review(ctx),
         }
     }
 
@@ -1173,7 +1239,66 @@ impl StudioShellApp {
             PaletteAction::FocusSidebarHttp => {
                 self.settings.show_sidebar = true;
                 self.sidebar_tab = SidebarTab::HttpClient;
+                self.dev_suite.workbench_open = false;
                 self.http_state.workbench_open = true;
+            }
+            PaletteAction::FocusDatabase => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Database;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::Database;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusDockerPorts => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::DockerPorts;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusDevTools => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::DevTools;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusEnvQuality => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                if let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) {
+                    self.dev_suite.refresh_workspace_metadata(&root);
+                }
+                self.dev_suite.section = DevSuiteSection::EnvQuality;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusRenameSymbol => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::ProE2e;
+                self.dev_suite.pro_tab = ProSubTab::Rename;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusGitHubPrs => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::ProE2e;
+                self.dev_suite.pro_tab = ProSubTab::GitHub;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusE2eRunner => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::ProE2e;
+                self.dev_suite.pro_tab = ProSubTab::E2e;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::TriggerAiCodeReview => {
+                self.trigger_ai_code_review(ctx.clone());
             }
             PaletteAction::OpenInlineAi => {
                 if let Some(idx) = self.active_tab
@@ -1596,7 +1721,9 @@ impl StudioShellApp {
                         (SidebarTab::Outline, RailIcon::Outline, "Outline de Símbolos (Ctrl+Shift+O)"),
                         (SidebarTab::Search, RailIcon::Search, "Busca & Substituição Global (Ctrl+Shift+H)"),
                         (SidebarTab::Git, RailIcon::Git, "Git, Commits & Linhagem de Branch"),
-                        (SidebarTab::HttpClient, RailIcon::HttpClient, "API Client — Requisições HTTP, Coleções e Ambientes"),
+                        (SidebarTab::HttpClient, RailIcon::HttpClient, "API Client — HTTP, OpenAPI, WebSocket & SSE"),
+                        (SidebarTab::Database, RailIcon::Database, "Banco de Dados — PostgreSQL, SQLite, Redis e MySQL"),
+                        (SidebarTab::DevSuite, RailIcon::DevSuite, "Dev Suite — Docker, Portas, DevTools, .env, Rename, GitHub PRs e E2E"),
                     ] {
                         let active = self.settings.show_sidebar && self.sidebar_tab == tab;
                         if ds_rail_button(ui, icon, active, tip, palette).clicked() {
@@ -1606,7 +1733,15 @@ impl StudioShellApp {
                                 self.settings.show_sidebar = true;
                                 self.sidebar_tab = tab;
                                 if tab == SidebarTab::HttpClient {
+                                    self.dev_suite.workbench_open = false;
                                     self.http_state.workbench_open = true;
+                                } else if tab == SidebarTab::Database {
+                                    self.http_state.workbench_open = false;
+                                    self.dev_suite.section = DevSuiteSection::Database;
+                                    self.dev_suite.workbench_open = true;
+                                } else if tab == SidebarTab::DevSuite {
+                                    self.http_state.workbench_open = false;
+                                    self.dev_suite.workbench_open = true;
                                 }
                             }
                         }
@@ -1879,6 +2014,7 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         let mut pending_action: Option<SidebarAction> = None;
+        let mut pending_dev_action: Option<DevSuiteAction> = None;
         let mut jump_line: Option<usize> = None;
 
         let active_file_path = self
@@ -1911,6 +2047,8 @@ impl StudioShellApp {
                             SidebarTab::Search => "BUSCA GLOBAL",
                             SidebarTab::Git => "CONTROLE DE VERSÃO",
                             SidebarTab::HttpClient => "API CLIENT",
+                            SidebarTab::Database => "BANCO DE DADOS",
+                            SidebarTab::DevSuite => "DEV SUITE",
                         };
                         ui.label(
                             RichText::new(header_title)
@@ -2021,9 +2159,28 @@ impl StudioShellApp {
                                 pending_action = Some(SidebarAction::Notice(msg));
                             }
                         }
+                        SidebarTab::Database => {
+                            if let Some(act) =
+                                render_database_sidebar(ui, &mut self.dev_suite, palette)
+                            {
+                                pending_dev_action = Some(act);
+                            }
+                        }
+                        SidebarTab::DevSuite => {
+                            let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                            if let Some(act) =
+                                render_dev_suite_sidebar(ui, &mut self.dev_suite, root, palette)
+                            {
+                                pending_dev_action = Some(act);
+                            }
+                        }
                     }
                 });
             });
+
+        if let Some(act) = pending_dev_action {
+            self.handle_dev_suite_action(act, ui.ctx().clone());
+        }
 
         if let Some(line) = jump_line {
             self.jump_active_to_line(line);
@@ -2474,6 +2631,23 @@ impl StudioShellApp {
                             palette,
                         ) {
                             self.status_notice = Some(msg);
+                        }
+                        return;
+                    }
+                    if self.dev_suite.workbench_open {
+                        let current_file = self.active_tab.and_then(|i| self.tabs.get(i)).and_then(|t| {
+                            t.editor
+                                .file_path()
+                                .map(|p| (p.to_path_buf(), t.editor.cursor_point().line + 1))
+                        });
+                        if let Some(act) = render_dev_suite_workbench(
+                            ui,
+                            &mut self.dev_suite,
+                            workspace_root.as_deref(),
+                            current_file.as_ref().map(|(p, l)| (p.as_path(), *l)),
+                            palette,
+                        ) {
+                            self.handle_dev_suite_action(act, ui.ctx().clone());
                         }
                         return;
                     }
@@ -2994,6 +3168,9 @@ impl eframe::App for StudioShellApp {
         }
         if let Some(msg) = self.http_state.poll_response() {
             self.status_notice = Some(msg);
+        }
+        if let Some(act) = self.dev_suite.poll() {
+            self.handle_dev_suite_action(act, ctx.clone());
         }
 
         self.render_top_bar(ui);

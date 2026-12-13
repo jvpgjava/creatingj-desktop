@@ -13,6 +13,7 @@ members = [
     "crates/git-client",
     "crates/ai-client",
     "crates/http-client",
+    "crates/dev-suite",
     "crates/agent-bridge",
     "crates/ui-shell",
     "crates/desktop-app",
@@ -45,6 +46,7 @@ getrandom = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = "4.2.0"
 proptest = "1.6"
+regex = "1"
 rfd = "0.15"
 ropey = "1.6.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

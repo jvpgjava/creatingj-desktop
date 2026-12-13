@@ -797,6 +797,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "creatingj-dev-suite"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "creatingj-http-client",
+ "getrandom 0.4.3",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "creatingj-git-client"
 version = "0.1.0"
 dependencies = [
@@ -902,6 +917,7 @@ version = "0.1.0"
 dependencies = [
  "creatingj-agent-bridge",
  "creatingj-ai-client",
+ "creatingj-dev-suite",
  "creatingj-git-client",
  "creatingj-http-client",
  "creatingj-lsp-client",
