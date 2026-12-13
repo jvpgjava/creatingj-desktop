@@ -10,11 +10,16 @@ use eframe::egui::{
 };
 use std::env;
 use std::fs;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const INSTALLER_LOGO_PNG: &[u8] = include_bytes!("../../../assets/creatingj-installer.png");
 const IDE_ICO_BYTES: &[u8] = include_bytes!("../../../assets/creatingj-ide.ico");
@@ -274,7 +279,10 @@ impl eframe::App for InstallerApp {
                                     .set_title("Escolher pasta de instalação — CreatingJ Studio")
                                     .pick_folder()
                             {
-                                self.install_dir_input = folder.display().to_string();
+                                let final_dir = normalize_install_dir(&folder);
+                                self.install_dir_input = final_dir.display().to_string();
+                                self.already_installed =
+                                    final_dir.join("creatingj-studio.exe").is_file();
                             }
                         });
 
@@ -331,6 +339,7 @@ impl eframe::App for InstallerApp {
                         });
                     }
                     WizardStep::Running => {
+                        let content_w = ui.available_width().max(260.0);
                         ui.label(
                             RichText::new("Preparando CreatingJ Studio...")
                                 .strong()
@@ -339,7 +348,7 @@ impl eframe::App for InstallerApp {
                         ui.add_space(8.0);
                         ui.add(
                             ProgressBar::new(self.progress)
-                                .desired_width(f32::INFINITY)
+                                .desired_width(content_w)
                                 .show_percentage(),
                         );
                         ui.add_space(10.0);
@@ -349,16 +358,24 @@ impl eframe::App for InstallerApp {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
-                                ui.set_min_height(130.0);
-                                ui.set_width(ui.available_width());
-                                for line in &self.logs {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .small()
-                                            .monospace()
-                                            .color(Color32::from_rgb(172, 178, 190)),
-                                    );
-                                }
+                                ui.set_width((content_w - 22.0).max(220.0));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("cj_setup_logs")
+                                    .max_height(145.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for line in &self.logs {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(line)
+                                                        .small()
+                                                        .monospace()
+                                                        .color(Color32::from_rgb(172, 178, 190)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
                             });
                     }
                     WizardStep::Done => {
@@ -495,6 +512,28 @@ fn default_install_dir() -> PathBuf {
         )
 }
 
+/// Ensures installation never writes directly into a drive root (e.g. `D:\` -> `D:\CreatingJ Studio`).
+fn normalize_install_dir(selected: &Path) -> PathBuf {
+    let is_creatingj_dir = selected
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("CreatingJ Studio") || n.eq_ignore_ascii_case("CreatingJStudio"));
+    if is_creatingj_dir {
+        selected.to_path_buf()
+    } else {
+        selected.join("CreatingJ Studio")
+    }
+}
+
+fn hidden_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn send_step(
     tx: &mpsc::Sender<InstallProgress>,
     ctx: &egui::Context,
@@ -517,11 +556,16 @@ fn run_install_pipeline(
     if opts.install_dir.as_os_str().is_empty() {
         return Err("Informe uma pasta de instalação válida.".to_owned());
     }
+    let install_dir = if opts.install_dir.parent().is_none() {
+        opts.install_dir.join("CreatingJ Studio")
+    } else {
+        opts.install_dir.clone()
+    };
 
     send_step(tx, ctx, 0.15, "Encerrando instâncias abertas do CreatingJ Studio...");
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
+        let _ = hidden_cmd("taskkill")
             .args(["/F", "/IM", "creatingj-studio.exe"])
             .output();
     }
@@ -530,20 +574,20 @@ fn run_install_pipeline(
         tx,
         ctx,
         0.30,
-        format!("Criando diretório {}...", opts.install_dir.display()),
+        format!("Criando diretório {}...", install_dir.display()),
     );
-    fs::create_dir_all(&opts.install_dir)
+    fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Falha ao criar pasta de instalação: {e}"))?;
 
-    let target_exe = opts.install_dir.join("creatingj-studio.exe");
-    let target_ico = opts.install_dir.join("creatingj-ide.ico");
+    let target_exe = install_dir.join("creatingj-studio.exe");
+    let target_ico = install_dir.join("creatingj-ide.ico");
 
     send_step(tx, ctx, 0.50, "Instalando executável e ícones oficiais...");
     write_studio_binary(&target_exe)?;
     fs::write(&target_ico, IDE_ICO_BYTES)
         .map_err(|e| format!("Falha ao gravar ícone oficial: {e}"))?;
 
-    let cj_cmd = opts.install_dir.join("cj.cmd");
+    let cj_cmd = install_dir.join("cj.cmd");
     let cj_script = "@echo off\r\nsetlocal\r\nif \"%~1\"==\"\" (\r\n    start \"\" \"%~dp0creatingj-studio.exe\"\r\n) else (\r\n    start \"\" \"%~dp0creatingj-studio.exe\" %*\r\n)\r\n";
     fs::write(&cj_cmd, cj_script).map_err(|e| format!("Falha ao criar comando cj.cmd: {e}"))?;
 
@@ -587,7 +631,7 @@ fn run_install_pipeline(
     {
         if opts.add_to_path {
             send_step(tx, ctx, 0.70, "Registrando 'cj' e 'creatingj-studio' no PATH...");
-            run_ps_integration_add_path(&opts.install_dir)?;
+            run_ps_integration_add_path(&install_dir)?;
         }
         if opts.create_shortcuts {
             send_step(tx, ctx, 0.85, "Criando atalhos no Menu Iniciar e Área de Trabalho...");
@@ -600,13 +644,13 @@ fn run_install_pipeline(
                 0.95,
                 "Registrando 'Abrir com CreatingJ Studio' no Windows Explorer...",
             );
-            run_ps_context_menu(&target_exe, &target_ico)?;
+            run_reg_context_menu(&target_exe, &target_ico)?;
         }
     }
 
     Ok(format!(
         "Instalado em {}.\nUse 'cj .' ou 'creatingj-studio .' no terminal ou clique com o botão direito em qualquer pasta.",
-        opts.install_dir.display()
+        install_dir.display()
     ))
 }
 
@@ -648,26 +692,37 @@ fn run_uninstall_pipeline(
     send_step(tx, ctx, 0.30, "Encerrando CreatingJ Studio...");
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
+        let _ = hidden_cmd("taskkill")
             .args(["/F", "/IM", "creatingj-studio.exe"])
             .output();
         send_step(tx, ctx, 0.60, "Removendo atalhos, PATH e menu de contexto...");
+        for key in [
+            r"HKCU\Software\Classes\Directory\shell\CreatingJStudio",
+            r"HKCU\Software\Classes\Directory\Background\shell\CreatingJStudio",
+            r"HKCU\Software\Classes\*\shell\CreatingJStudio",
+        ] {
+            let _ = hidden_cmd("reg").args(["delete", key, "/f"]).output();
+        }
         let escaped = install_dir.display().to_string().replace('\'', "''");
         let ps = format!(
             "$ErrorActionPreference='SilentlyContinue'; \
-             foreach($k in @('HKCU:\\Software\\Classes\\Directory\\shell\\CreatingJStudio','HKCU:\\Software\\Classes\\Directory\\Background\\shell\\CreatingJStudio','HKCU:\\Software\\Classes\\*\\shell\\CreatingJStudio')){{ Remove-Item -Path $k -Recurse -Force }}; \
              Remove-Item (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\CreatingJ Studio.lnk') -Force; \
              Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'CreatingJ Studio.lnk') -Force; \
              $p=[Environment]::GetEnvironmentVariable('Path','User'); \
              if($p){{ $f=($p -split ';' | Where-Object {{ $_ -and ($_ -ne '{escaped}') }}) -join ';'; [Environment]::SetEnvironmentVariable('Path',$f,'User') }}"
         );
-        let _ = Command::new("powershell")
+        let _ = hidden_cmd("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
             .output();
     }
     send_step(tx, ctx, 0.85, "Removendo arquivos da pasta de instalação...");
-    if install_dir.exists() {
+    // Safety: NEVER delete a drive root!
+    if install_dir.parent().is_some() && install_dir.exists() {
         let _ = fs::remove_dir_all(install_dir);
+    } else if install_dir.exists() {
+        for f in ["creatingj-studio.exe", "creatingj-ide.ico", "cj.cmd"] {
+            let _ = fs::remove_file(install_dir.join(f));
+        }
     }
     "CreatingJ Studio foi removido com segurança.".to_owned()
 }
@@ -696,22 +751,48 @@ fn run_ps_create_shortcuts(exe: &Path, ico: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_ps_context_menu(exe: &Path, ico: &Path) -> Result<(), String> {
-    let exe_s = exe.display().to_string().replace('\'', "''");
-    let ico_s = ico.display().to_string().replace('\'', "''");
-    let script = format!(
-        "$entries=@(\
-         @{{K='HKCU:\\Software\\Classes\\Directory\\shell\\CreatingJStudio'; C='\"{exe_s}\" \"%1\"'}}, \
-         @{{K='HKCU:\\Software\\Classes\\Directory\\Background\\shell\\CreatingJStudio'; C='\"{exe_s}\" \"%V\"'}}, \
-         @{{K='HKCU:\\Software\\Classes\\*\\shell\\CreatingJStudio'; C='\"{exe_s}\" \"%1\"'}}); \
-         foreach($e in $entries){{ New-Item -Path $e.K -Force | Out-Null; Set-ItemProperty -Path $e.K -Name '(Default)' -Value 'Abrir com CreatingJ Studio'; Set-ItemProperty -Path $e.K -Name 'Icon' -Value '{ico_s},0'; $ck=Join-Path $e.K 'command'; New-Item -Path $ck -Force | Out-Null; Set-ItemProperty -Path $ck -Name '(Default)' -Value $e.C }}"
-    );
-    run_ps(&script)
+fn run_reg_context_menu(exe: &Path, ico: &Path) -> Result<(), String> {
+    let exe_s = exe.display().to_string();
+    let ico_s = format!("{},0", ico.display());
+    let entries = [
+        (
+            r"HKCU\Software\Classes\Directory\shell\CreatingJStudio",
+            format!("\"{exe_s}\" \"%1\""),
+        ),
+        (
+            r"HKCU\Software\Classes\Directory\Background\shell\CreatingJStudio",
+            format!("\"{exe_s}\" \"%V\""),
+        ),
+        (
+            r"HKCU\Software\Classes\*\shell\CreatingJStudio",
+            format!("\"{exe_s}\" \"%1\""),
+        ),
+    ];
+    for (key, cmd_val) in entries {
+        run_reg(&["add", key, "/ve", "/d", "Abrir com CreatingJ Studio", "/f"])?;
+        run_reg(&["add", key, "/v", "Icon", "/d", &ico_s, "/f"])?;
+        let cmd_key = format!(r"{key}\command");
+        run_reg(&["add", &cmd_key, "/ve", "/d", &cmd_val, "/f"])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn run_reg(args: &[&str]) -> Result<(), String> {
+    let out = hidden_cmd("reg")
+        .args(args)
+        .output()
+        .map_err(|e| format!("Falha ao atualizar registro do Windows: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn run_ps(script: &str) -> Result<(), String> {
-    let out = Command::new("powershell")
+    let out = hidden_cmd("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
         .output()
         .map_err(|e| format!("Falha ao executar integração Windows: {e}"))?;

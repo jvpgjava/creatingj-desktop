@@ -90,19 +90,18 @@ foreach ($ShortcutPath in @(
     $Shortcut.Save()
 }
 
-# Menu de contexto do Windows Explorer (HKCU, sem precisar de Admin)
+# Menu de contexto do Windows Explorer (HKCU, sem precisar de Admin — usa reg.exe para evitar expansao de '*')
+$IconPath = Join-Path $InstallDir "creatingj-ide.ico"
+$IconRef = if (Test-Path $IconPath) { "$IconPath,0" } else { "$TargetExe,0" }
 $MenuEntries = @(
-    @{ Key = "HKCU:\Software\Classes\Directory\shell\CreatingJStudio"; Cmd = "`"$TargetExe`" `"%1`"" },
-    @{ Key = "HKCU:\Software\Classes\Directory\Background\shell\CreatingJStudio"; Cmd = "`"$TargetExe`" `"%V`"" },
-    @{ Key = "HKCU:\Software\Classes\*\shell\CreatingJStudio"; Cmd = "`"$TargetExe`" `"%1`"" }
+    @{ Key = "HKCU\Software\Classes\Directory\shell\CreatingJStudio"; Cmd = "`"$TargetExe`" `"%1`"" },
+    @{ Key = "HKCU\Software\Classes\Directory\Background\shell\CreatingJStudio"; Cmd = "`"$TargetExe`" `"%V`"" },
+    @{ Key = "HKCU\Software\Classes\*\shell\CreatingJStudio"; Cmd = "`"$TargetExe`" `"%1`"" }
 )
 foreach ($Entry in $MenuEntries) {
-    New-Item -Path $Entry.Key -Force | Out-Null
-    Set-ItemProperty -Path $Entry.Key -Name "(Default)" -Value "Abrir com CreatingJ Studio"
-    Set-ItemProperty -Path $Entry.Key -Name "Icon" -Value "$TargetExe,0"
-    $CmdKey = Join-Path $Entry.Key "command"
-    New-Item -Path $CmdKey -Force | Out-Null
-    Set-ItemProperty -Path $CmdKey -Name "(Default)" -Value $Entry.Cmd
+    & reg.exe add $Entry.Key /ve /d "Abrir com CreatingJ Studio" /f | Out-Null
+    & reg.exe add $Entry.Key /v Icon /d $IconRef /f | Out-Null
+    & reg.exe add "$($Entry.Key)\command" /ve /d $Entry.Cmd /f | Out-Null
 }
 
 Write-Host "CreatingJ Studio instalado com sucesso!" -ForegroundColor Green
