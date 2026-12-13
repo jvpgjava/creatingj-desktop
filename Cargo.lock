@@ -811,10 +811,15 @@ name = "creatingj-http-client"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "getrandom 0.4.3",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "ureq",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -1,12 +1,25 @@
+pub mod openapi;
+pub mod realtime;
+
+pub use openapi::{
+    OpenApiImportResult, export_openapi_spec, export_postman_collection, import_openapi_from_url,
+    import_openapi_spec, parse_yaml_to_json,
+};
+pub use realtime::{
+    RealtimeDirection, RealtimeEvent, RealtimeHandle, RealtimeMessage, RealtimeProtocol,
+    connect_sse, connect_websocket,
+};
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -128,6 +141,42 @@ impl BodyKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OAuth2GrantType {
+    #[default]
+    ClientCredentials,
+    Password,
+    RefreshToken,
+}
+
+impl OAuth2GrantType {
+    pub const ALL: [Self; 3] = [Self::ClientCredentials, Self::Password, Self::RefreshToken];
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::ClientCredentials => "client_credentials",
+            Self::Password => "password",
+            Self::RefreshToken => "refresh_token",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClientCredentials => "Client Credentials",
+            Self::Password => "Password",
+            Self::RefreshToken => "Refresh Token",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "password" => Self::Password,
+            "refresh_token" => Self::RefreshToken,
+            _ => Self::ClientCredentials,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AuthConfig {
     #[default]
@@ -144,6 +193,16 @@ pub enum AuthConfig {
         value: String,
         in_query: bool,
     },
+    OAuth2 {
+        grant_type: OAuth2GrantType,
+        token_url: String,
+        client_id: String,
+        client_secret: String,
+        username: String,
+        password: String,
+        scope: String,
+        access_token: String,
+    },
 }
 
 impl AuthConfig {
@@ -153,8 +212,294 @@ impl AuthConfig {
             Self::Bearer { .. } => "bearer",
             Self::Basic { .. } => "basic",
             Self::ApiKey { .. } => "apikey",
+            Self::OAuth2 { .. } => "oauth2",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreRequestOp {
+    #[default]
+    SetVar,
+    Base64Encode,
+    Sha256Hex,
+}
+
+impl PreRequestOp {
+    pub const ALL: [Self; 3] = [Self::SetVar, Self::Base64Encode, Self::Sha256Hex];
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::SetVar => "set",
+            Self::Base64Encode => "base64",
+            Self::Sha256Hex => "sha256",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SetVar => "Definir Var",
+            Self::Base64Encode => "Base64",
+            Self::Sha256Hex => "SHA-256 Hex",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base64" => Self::Base64Encode,
+            "sha256" => Self::Sha256Hex,
+            _ => Self::SetVar,
+        }
+    }
+}
+
+/// Declarative pre-request action executed before interpolation (zero JS VM overhead).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreRequestAction {
+    pub var_name: String,
+    pub op: PreRequestOp,
+    pub expr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieEntry {
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+    pub value: String,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+/// Automatic lightweight in-memory Cookie Jar shared across requests & Collection Runner.
+#[derive(Debug, Clone, Default)]
+pub struct CookieJar {
+    pub entries: Vec<CookieEntry>,
+}
+
+impl CookieJar {
+    pub fn set_cookie(&mut self, entry: CookieEntry) {
+        if let Some(existing) = self.entries.iter_mut().find(|c| {
+            c.domain.eq_ignore_ascii_case(&entry.domain)
+                && c.path == entry.path
+                && c.name == entry.name
+        }) {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
+    }
+
+    pub fn remove(&mut self, domain: &str, name: &str) {
+        self.entries
+            .retain(|c| !(c.domain.eq_ignore_ascii_case(domain) && c.name == name));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn ingest_response_headers(
+        &mut self,
+        req_url: &str,
+        headers: &[(String, String)],
+    ) -> Vec<CookieEntry> {
+        let host = extract_url_host(req_url).unwrap_or_default();
+        let mut parsed = Vec::new();
+        for (k, v) in headers {
+            if !k.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            let mut parts = v.split(';');
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let Some((c_name, c_val)) = first.split_once('=') else {
+                continue;
+            };
+            let name = c_name.trim().to_owned();
+            let value = c_val.trim().to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let mut domain = host.clone();
+            let mut path = "/".to_owned();
+            let mut secure = false;
+            let mut http_only = false;
+            let mut expired = false;
+            for attr in parts {
+                let t = attr.trim();
+                if t.eq_ignore_ascii_case("secure") {
+                    secure = true;
+                } else if t.eq_ignore_ascii_case("httponly") {
+                    http_only = true;
+                } else if let Some((ak, av)) = t.split_once('=') {
+                    let ak_low = ak.trim().to_ascii_lowercase();
+                    let av_trim = av.trim();
+                    if ak_low == "domain" && !av_trim.is_empty() {
+                        av_trim.trim_start_matches('.').clone_into(&mut domain);
+                    } else if ak_low == "path" && !av_trim.is_empty() {
+                        av_trim.clone_into(&mut path);
+                    } else if ak_low == "max-age" && av_trim.parse::<i64>().is_ok_and(|n| n <= 0) {
+                        expired = true;
+                    }
+                }
+            }
+            if expired {
+                self.remove(&domain, &name);
+            } else {
+                let entry = CookieEntry {
+                    domain,
+                    path,
+                    name,
+                    value,
+                    secure,
+                    http_only,
+                };
+                self.set_cookie(entry.clone());
+                parsed.push(entry);
+            }
+        }
+        parsed
+    }
+
+    pub fn cookie_header_for(&self, req_url: &str) -> Option<String> {
+        let host = extract_url_host(req_url)?;
+        let req_path = extract_url_path(req_url);
+        let is_https = req_url.starts_with("https://");
+        let pairs: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|c| {
+                let domain_ok = host.eq_ignore_ascii_case(&c.domain)
+                    || host
+                        .to_ascii_lowercase()
+                        .ends_with(&format!(".{}", c.domain.to_ascii_lowercase()));
+                let path_ok = req_path.starts_with(&c.path);
+                let secure_ok = !c.secure || is_https;
+                domain_ok && path_ok && secure_ok
+            })
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs.join("; "))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OAuth2TokenResult {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: Option<u64>,
+    pub refresh_token: Option<String>,
+}
+
+/// Fetches an `OAuth2` token (`client_credentials`, `password`, or `refresh_token`) from a token endpoint.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_oauth2_token(
+    grant_type: OAuth2GrantType,
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    username: &str,
+    password: &str,
+    scope: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<OAuth2TokenResult, HttpClientError> {
+    let url = interpolate_vars(token_url.trim(), env_vars);
+    if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return Err(HttpClientError::InvalidUrl(
+            "Informe a Token URL (http:// ou https://) para OAuth 2.0.".to_owned(),
+        ));
+    }
+    let mut form = vec![("grant_type".to_owned(), grant_type.as_wire().to_owned())];
+    let cid = interpolate_vars(client_id.trim(), env_vars);
+    let csec = interpolate_vars(client_secret.trim(), env_vars);
+    let sc = interpolate_vars(scope.trim(), env_vars);
+    if !cid.is_empty() {
+        form.push(("client_id".to_owned(), cid));
+    }
+    if !csec.is_empty() {
+        form.push(("client_secret".to_owned(), csec));
+    }
+    if !sc.is_empty() {
+        form.push(("scope".to_owned(), sc));
+    }
+    match grant_type {
+        OAuth2GrantType::ClientCredentials => {}
+        OAuth2GrantType::Password => {
+            form.push((
+                "username".to_owned(),
+                interpolate_vars(username.trim(), env_vars),
+            ));
+            form.push((
+                "password".to_owned(),
+                interpolate_vars(password.trim(), env_vars),
+            ));
+        }
+        OAuth2GrantType::RefreshToken => {
+            form.push((
+                "refresh_token".to_owned(),
+                interpolate_vars(password.trim(), env_vars),
+            ));
+        }
+    }
+    let encoded = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode_query(k), percent_encode_query(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let resp = agent
+        .post(&url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .send(encoded.as_bytes())
+        .map_err(|e| HttpClientError::Network(e.to_string()))?;
+    let status = resp.status().as_u16();
+    let bytes = resp
+        .into_body()
+        .with_config()
+        .limit(512 * 1024)
+        .read_to_vec()
+        .map_err(|e| HttpClientError::Network(e.to_string()))?;
+    let body = String::from_utf8_lossy(&bytes);
+    if status >= 400 {
+        return Err(HttpClientError::Network(format!(
+            "OAuth2 HTTP {status}: {body}"
+        )));
+    }
+    let json: Value = serde_json::from_str(&body)
+        .map_err(|e| HttpClientError::InvalidImport(format!("Resposta OAuth2 não é JSON: {e}")))?;
+    let access_token = json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            HttpClientError::InvalidImport("Campo 'access_token' ausente na resposta.".to_owned())
+        })?
+        .to_owned();
+    Ok(OAuth2TokenResult {
+        access_token,
+        token_type: json
+            .get("token_type")
+            .and_then(Value::as_str)
+            .unwrap_or("Bearer")
+            .to_owned(),
+        expires_in: json.get("expires_in").and_then(Value::as_u64),
+        refresh_token: json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,8 +546,11 @@ pub struct ApiRequest {
     pub graphql_variables: String,
     pub auth: AuthConfig,
     pub vars: BTreeMap<String, String>,
+    pub pre_actions: Vec<PreRequestAction>,
     pub assertions: Vec<BruAssertion>,
     pub captures: Vec<PostResponseCapture>,
+    pub timeout_secs: u64,
+    pub follow_redirects: bool,
     pub file_path: Option<PathBuf>,
 }
 
@@ -227,11 +575,14 @@ impl Default for ApiRequest {
             graphql_variables: "{\n  \n}".to_owned(),
             auth: AuthConfig::None,
             vars: BTreeMap::new(),
+            pre_actions: Vec::new(),
             assertions: vec![BruAssertion {
                 expr: "res.status".to_owned(),
                 expectation: "eq 200".to_owned(),
             }],
             captures: Vec::new(),
+            timeout_secs: 30,
+            follow_redirects: true,
             file_path: None,
         }
     }
@@ -265,6 +616,14 @@ pub struct HttpExecutionResponse {
     pub is_json: bool,
     pub assertion_results: Vec<AssertionResult>,
     pub captured_vars: Vec<(String, String)>,
+    pub set_cookies: Vec<CookieEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CollectionRunOptions {
+    pub folder_filter: Option<String>,
+    pub delay_ms: u64,
+    pub stop_on_error: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -299,14 +658,18 @@ pub enum SnippetLang {
     JavaScriptFetch,
     PythonRequests,
     RustUreq,
+    GoNetHttp,
+    JavaHttpClient,
 }
 
 impl SnippetLang {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Curl,
         Self::JavaScriptFetch,
         Self::PythonRequests,
         Self::RustUreq,
+        Self::GoNetHttp,
+        Self::JavaHttpClient,
     ];
 
     pub fn label(self) -> &'static str {
@@ -315,6 +678,8 @@ impl SnippetLang {
             Self::JavaScriptFetch => "JS (fetch)",
             Self::PythonRequests => "Python",
             Self::RustUreq => "Rust",
+            Self::GoNetHttp => "Go",
+            Self::JavaHttpClient => "Java",
         }
     }
 }
@@ -536,6 +901,59 @@ pub fn parse_request_text(raw: &str, file_path: Option<PathBuf>) -> Option<ApiRe
                 value,
                 in_query,
             };
+        } else if block_name == "auth:oauth2" {
+            let mut grant_type = OAuth2GrantType::ClientCredentials;
+            let mut token_url = String::new();
+            let mut client_id = String::new();
+            let mut client_secret = String::new();
+            let mut username = String::new();
+            let mut password = String::new();
+            let mut scope = String::new();
+            let mut access_token = String::new();
+            for (k, v) in parse_kv_lines(&body) {
+                match k.as_str() {
+                    "grant_type" => grant_type = OAuth2GrantType::from_wire(&v),
+                    "token_url" => token_url = v,
+                    "client_id" => client_id = v,
+                    "client_secret" => client_secret = v,
+                    "username" => username = v,
+                    "password" => password = v,
+                    "scope" => scope = v,
+                    "access_token" => access_token = v,
+                    _ => {}
+                }
+            }
+            req.auth = AuthConfig::OAuth2 {
+                grant_type,
+                token_url,
+                client_id,
+                client_secret,
+                username,
+                password,
+                scope,
+                access_token,
+            };
+        } else if block_name == "pre:actions" {
+            for (k, v) in parse_kv_lines(&body) {
+                let (op, expr) = if let Some((op_raw, rest)) = v.split_once(' ') {
+                    (PreRequestOp::from_wire(op_raw), rest.trim().to_owned())
+                } else {
+                    (PreRequestOp::SetVar, v)
+                };
+                req.pre_actions.push(PreRequestAction {
+                    var_name: k,
+                    op,
+                    expr,
+                });
+            }
+        } else if block_name == "settings" {
+            for (k, v) in parse_kv_lines(&body) {
+                match k.as_str() {
+                    "timeout" => req.timeout_secs = v.parse().unwrap_or(30).clamp(1, 300),
+                    "redirects" => req.follow_redirects = v != "false",
+                    _ => {}
+                }
+            }
         } else if block_name == "vars:pre-request" || block_name == "vars" {
             for (k, v) in parse_kv_lines(&body) {
                 req.vars.insert(k, v);
@@ -713,6 +1131,54 @@ pub fn serialize_request_text(req: &ApiRequest) -> String {
                 value.trim()
             );
         }
+        AuthConfig::OAuth2 {
+            grant_type,
+            token_url,
+            client_id,
+            client_secret,
+            username,
+            password,
+            scope,
+            access_token,
+        } => {
+            let _ = writeln!(
+                out,
+                "auth:oauth2 {{\n  grant_type: {}\n  token_url: {}\n  client_id: {}\n  client_secret: {}\n  username: {}\n  password: {}\n  scope: {}\n  access_token: {}\n}}\n",
+                grant_type.as_wire(),
+                token_url.trim(),
+                client_id.trim(),
+                client_secret.trim(),
+                username.trim(),
+                password.trim(),
+                scope.trim(),
+                access_token.trim()
+            );
+        }
+    }
+
+    if !req.pre_actions.is_empty() {
+        out.push_str("pre:actions {\n");
+        for act in &req.pre_actions {
+            if !act.var_name.trim().is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {}: {} {}",
+                    act.var_name.trim(),
+                    act.op.as_wire(),
+                    act.expr.trim()
+                );
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    if req.timeout_secs != 30 || !req.follow_redirects {
+        let _ = writeln!(
+            out,
+            "settings {{\n  timeout: {}\n  redirects: {}\n}}\n",
+            req.timeout_secs.clamp(1, 300),
+            req.follow_redirects
+        );
     }
 
     match req.body_kind {
@@ -1043,9 +1509,12 @@ fn collect_postman_items(items: &[Value], folder: &str, out: &mut Vec<ApiRequest
     }
 }
 
-/// Interpolates `{{var}}` placeholders using environment & request variables.
+/// Interpolates `{{var}}` and dynamic variables (`{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, `{{$randomEmail}}`, `{{$randomName}}`, `{{$randomBool}}`).
 pub fn interpolate_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     let mut out = input.to_owned();
+    if out.contains("{{$") {
+        out = expand_dynamic_vars(&out);
+    }
     for (k, v) in vars {
         let token = format!("{{{{{k}}}}}");
         if out.contains(&token) {
@@ -1055,16 +1524,139 @@ pub fn interpolate_vars(input: &str, vars: &BTreeMap<String, String>) -> String 
     out
 }
 
-/// Executes an `ApiRequest`, evaluates assertions, and extracts post-response variables.
-#[allow(clippy::too_many_lines)]
+fn expand_dynamic_vars(input: &str) -> String {
+    let mut out = input.to_owned();
+    while out.contains("{{$uuid}}") || out.contains("{{$guid}}") {
+        let u = generate_uuid_v4();
+        if out.contains("{{$uuid}}") {
+            out = out.replacen("{{$uuid}}", &u, 1);
+        } else {
+            out = out.replacen("{{$guid}}", &u, 1);
+        }
+    }
+    if out.contains("{{$timestamp}}") {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        out = out.replace("{{$timestamp}}", &ts.to_string());
+    }
+    if out.contains("{{$isoTimestamp}}") {
+        out = out.replace("{{$isoTimestamp}}", &format_utc_iso_now());
+    }
+    while out.contains("{{$randomInt}}") {
+        out = out.replacen("{{$randomInt}}", &(random_u32() % 10_000).to_string(), 1);
+    }
+    while out.contains("{{$randomEmail}}") {
+        let email = format!("user{}@creatingj.dev", random_u32() % 99_999);
+        out = out.replacen("{{$randomEmail}}", &email, 1);
+    }
+    while out.contains("{{$randomName}}") {
+        const NAMES: [&str; 8] = [
+            "Alice", "Bruno", "Carla", "Diego", "Elena", "Felipe", "Gabriela", "Lucas",
+        ];
+        let name = NAMES[(random_u32() as usize) % NAMES.len()];
+        out = out.replacen("{{$randomName}}", name, 1);
+    }
+    while out.contains("{{$randomBool}}") {
+        let b = if random_u32().is_multiple_of(2) {
+            "true"
+        } else {
+            "false"
+        };
+        out = out.replacen("{{$randomBool}}", b, 1);
+    }
+    out
+}
+
+fn random_u32() -> u32 {
+    let mut b = [0u8; 4];
+    let _ = getrandom::fill(&mut b);
+    u32::from_le_bytes(b)
+}
+
+fn generate_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+fn format_utc_iso_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400).cast_signed();
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Applies declarative pre-request actions into the variable map prior to request interpolation.
+pub fn apply_pre_request_actions(
+    actions: &[PreRequestAction],
+    vars: &mut BTreeMap<String, String>,
+) {
+    for act in actions {
+        let name = act.var_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let resolved = interpolate_vars(act.expr.trim(), vars);
+        let computed = match act.op {
+            PreRequestOp::SetVar => resolved,
+            PreRequestOp::Base64Encode => STANDARD.encode(resolved.as_bytes()),
+            PreRequestOp::Sha256Hex => {
+                let digest = Sha256::digest(resolved.as_bytes());
+                let mut hex = String::with_capacity(64);
+                for byte in digest {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                hex
+            }
+        };
+        vars.insert(name.to_owned(), computed);
+    }
+}
+
+/// Executes an `ApiRequest` with a fresh temporary cookie jar.
 pub fn execute_request(
     req: &ApiRequest,
     env_vars: &BTreeMap<String, String>,
+) -> Result<HttpExecutionResponse, HttpClientError> {
+    let mut jar = CookieJar::default();
+    execute_request_with_cookies(req, env_vars, &mut jar)
+}
+
+/// Executes an `ApiRequest` using a persistent `CookieJar`, pre-request actions, assertions, and captures.
+#[allow(clippy::too_many_lines)]
+pub fn execute_request_with_cookies(
+    req: &ApiRequest,
+    env_vars: &BTreeMap<String, String>,
+    cookie_jar: &mut CookieJar,
 ) -> Result<HttpExecutionResponse, HttpClientError> {
     let mut merged_vars = env_vars.clone();
     for (k, v) in &req.vars {
         merged_vars.insert(k.clone(), v.clone());
     }
+    apply_pre_request_actions(&req.pre_actions, &mut merged_vars);
 
     let mut url = interpolate_vars(req.url.trim(), &merged_vars);
     if url.is_empty() {
@@ -1098,6 +1690,12 @@ pub fn execute_request(
         })
         .collect();
 
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        && let Some(cookie_hdr) = cookie_jar.cookie_header_for(&url)
+    {
+        headers.push(("Cookie".to_owned(), cookie_hdr));
+    }
+
     match &req.auth {
         AuthConfig::None => {}
         AuthConfig::Bearer { token } => {
@@ -1125,6 +1723,12 @@ pub fn execute_request(
                 } else {
                     headers.push((k, v));
                 }
+            }
+        }
+        AuthConfig::OAuth2 { access_token, .. } => {
+            let tok = interpolate_vars(access_token.trim(), &merged_vars);
+            if !tok.is_empty() {
+                headers.push(("Authorization".to_owned(), format!("Bearer {tok}")));
             }
         }
     }
@@ -1191,8 +1795,11 @@ pub fn execute_request(
         }
     };
 
+    let timeout_secs = req.timeout_secs.clamp(1, 300);
+    let max_redirects = if req.follow_redirects { 10 } else { 0 };
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .max_redirects(max_redirects)
         .http_status_as_error(false)
         .build();
     let agent: ureq::Agent = config.into();
@@ -1295,10 +1902,18 @@ pub fn execute_request(
         (false, raw_body.clone())
     };
 
-    let assertion_results =
-        evaluate_assertions(&req.assertions, status, parsed_json.as_ref(), &raw_body);
-    let captured_vars =
-        extract_captures(&req.captures, status, parsed_json.as_ref(), &raw_body);
+    let set_cookies = cookie_jar.ingest_response_headers(&url, &resp_headers);
+    let ctx_eval = EvalContext {
+        status,
+        elapsed_ms,
+        size_bytes,
+        headers: &resp_headers,
+        cookies: &set_cookies,
+        json_body: parsed_json.as_ref(),
+        raw_body: &raw_body,
+    };
+    let assertion_results = evaluate_assertions_with_context(&req.assertions, &ctx_eval);
+    let captured_vars = extract_captures(&req.captures, &ctx_eval);
 
     Ok(HttpExecutionResponse {
         status,
@@ -1311,25 +1926,57 @@ pub fn execute_request(
         is_json,
         assertion_results,
         captured_vars,
+        set_cookies,
     })
 }
 
-/// Runs a sequence of requests (Collection Runner), chaining extracted post-response variables.
+/// Runs a sequence of requests (Collection Runner), chaining extracted variables and cookies.
 pub fn run_collection_sequence(
     requests: &[ApiRequest],
     initial_vars: &BTreeMap<String, String>,
 ) -> CollectionRunReport {
+    let mut jar = CookieJar::default();
+    run_collection_with_options(
+        requests,
+        initial_vars,
+        &mut jar,
+        &CollectionRunOptions::default(),
+    )
+}
+
+/// Runs a sequence of requests with folder filter, delay, stop-on-error, and shared `CookieJar`.
+pub fn run_collection_with_options(
+    requests: &[ApiRequest],
+    initial_vars: &BTreeMap<String, String>,
+    cookie_jar: &mut CookieJar,
+    options: &CollectionRunOptions,
+) -> CollectionRunReport {
     let mut vars = initial_vars.clone();
-    let mut items = Vec::with_capacity(requests.len());
+    let filtered: Vec<&ApiRequest> = requests
+        .iter()
+        .filter(|r| {
+            options
+                .folder_filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .is_none_or(|f| r.folder.eq_ignore_ascii_case(f))
+        })
+        .collect();
+    let mut items = Vec::with_capacity(filtered.len());
     let started = Instant::now();
 
-    for req in requests {
-        match execute_request(req, &vars) {
+    for (idx, req) in filtered.iter().enumerate() {
+        if idx > 0 && options.delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(options.delay_ms.min(10_000)));
+        }
+        match execute_request_with_cookies(req, &vars, cookie_jar) {
             Ok(resp) => {
                 for (k, v) in &resp.captured_vars {
                     vars.insert(k.clone(), v.clone());
                 }
                 let passed = resp.assertion_results.iter().filter(|a| a.passed).count();
+                let failed = passed < resp.assertion_results.len();
                 items.push(CollectionRunItem {
                     request_name: req.name.clone(),
                     method: req.method,
@@ -1340,6 +1987,9 @@ pub fn run_collection_sequence(
                     assertions_total: resp.assertion_results.len(),
                     error: None,
                 });
+                if failed && options.stop_on_error {
+                    break;
+                }
             }
             Err(err) => {
                 items.push(CollectionRunItem {
@@ -1352,6 +2002,9 @@ pub fn run_collection_sequence(
                     assertions_total: req.assertions.len(),
                     error: Some(err.to_string()),
                 });
+                if options.stop_on_error {
+                    break;
+                }
             }
         }
     }
@@ -1361,6 +2014,40 @@ pub fn run_collection_sequence(
         total_ms: started.elapsed().as_millis(),
         updated_vars: vars,
     }
+}
+
+/// Formats a `CollectionRunReport` as clean Markdown suitable for PRs, CI, or bug reports.
+pub fn format_run_report_markdown(report: &CollectionRunReport) -> String {
+    let passed = report
+        .items
+        .iter()
+        .filter(|i| i.error.is_none() && i.assertions_passed == i.assertions_total)
+        .count();
+    let mut out = format!(
+        "# Relatório CreatingJ API Runner\n\n- **Resultado:** {passed}/{} OK\n- **Tempo total:** {} ms\n\n| Status | Método | Requisição | HTTP | Tempo | Asserts |\n|---|---|---|---|---|---|\n",
+        report.items.len(),
+        report.total_ms
+    );
+    for item in &report.items {
+        let icon = if item.error.is_none() && item.assertions_passed == item.assertions_total {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        let http = item
+            .status
+            .map_or_else(|| "ERR".to_owned(), |s| s.to_string());
+        let _ = writeln!(
+            out,
+            "| {icon} | `{}` | {} | {http} | {} ms | {}/{} |",
+            item.method.as_str(),
+            item.request_name,
+            item.elapsed_ms,
+            item.assertions_passed,
+            item.assertions_total
+        );
+    }
+    out
 }
 
 /// Generates ready-to-use client code in cURL, JS `fetch`, Python `requests`, or Rust `ureq`.
@@ -1406,6 +2093,12 @@ pub fn to_code_snippet(
             hdrs.push((
                 interpolate_vars(key.trim(), env_vars),
                 interpolate_vars(value.trim(), env_vars),
+            ));
+        }
+        AuthConfig::OAuth2 { access_token, .. } => {
+            hdrs.push((
+                "Authorization".to_owned(),
+                format!("Bearer {}", interpolate_vars(access_token.trim(), env_vars)),
             ));
         }
     }
@@ -1483,6 +2176,50 @@ pub fn to_code_snippet(
             out.push_str("println!(\"{}\", resp.status());\n");
             out
         }
+        SnippetLang::GoNetHttp => {
+            let mut out = String::from("package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n");
+            if body.is_some() {
+                out.push_str("\t\"strings\"\n");
+            }
+            out.push_str(")\n\nfunc main() {\n");
+            let body_expr = body.as_ref().map_or_else(
+                || "nil".to_owned(),
+                |b| format!("strings.NewReader(`{}`)", b.replace('`', "'")),
+            );
+            let _ = writeln!(
+                out,
+                "\treq, _ := http.NewRequest(\"{}\", \"{url}\", {body_expr})",
+                req.method.as_str()
+            );
+            for (k, v) in &hdrs {
+                let _ = writeln!(out, "\treq.Header.Set(\"{k}\", \"{v}\")");
+            }
+            out.push_str("\tresp, _ := http.DefaultClient.Do(req)\n\tdefer resp.Body.Close()\n\tdata, _ := io.ReadAll(resp.Body)\n\tfmt.Println(resp.Status, string(data))\n}\n");
+            out
+        }
+        SnippetLang::JavaHttpClient => {
+            let mut out = String::from("var client = java.net.http.HttpClient.newHttpClient();\nvar builder = java.net.http.HttpRequest.newBuilder()\n");
+            let _ = writeln!(out, "    .uri(java.net.URI.create(\"{url}\"))");
+            for (k, v) in &hdrs {
+                let _ = writeln!(out, "    .header(\"{k}\", \"{v}\")");
+            }
+            if let Some(b) = &body {
+                let escaped = b.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+                let _ = writeln!(
+                    out,
+                    "    .method(\"{}\", java.net.http.HttpRequest.BodyPublishers.ofString(\"{escaped}\"));",
+                    req.method.as_str()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    .method(\"{}\", java.net.http.HttpRequest.BodyPublishers.noBody());",
+                    req.method.as_str()
+                );
+            }
+            out.push_str("var resp = client.send(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofString());\nSystem.out.println(resp.statusCode() + \" \" + resp.body());\n");
+            out
+        }
     }
 }
 
@@ -1533,11 +2270,19 @@ fn build_multipart_body(
     Ok(body)
 }
 
+struct EvalContext<'a> {
+    status: u16,
+    elapsed_ms: u128,
+    size_bytes: usize,
+    headers: &'a [(String, String)],
+    cookies: &'a [CookieEntry],
+    json_body: Option<&'a Value>,
+    raw_body: &'a str,
+}
+
 fn extract_captures(
     captures: &[PostResponseCapture],
-    status: u16,
-    json_body: Option<&Value>,
-    raw_body: &str,
+    ctx: &EvalContext<'_>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for cap in captures {
@@ -1546,7 +2291,7 @@ fn extract_captures(
         if name.is_empty() || expr.is_empty() {
             continue;
         }
-        let val = resolve_expr_value(expr, status, json_body, raw_body);
+        let val = resolve_expr_value(expr, ctx);
         if val != "undefined" && val != "null" {
             out.push((name.to_owned(), val));
         }
@@ -1560,13 +2305,29 @@ pub fn evaluate_assertions(
     json_body: Option<&Value>,
     raw_body: &str,
 ) -> Vec<AssertionResult> {
+    let ctx = EvalContext {
+        status,
+        elapsed_ms: 0,
+        size_bytes: raw_body.len(),
+        headers: &[],
+        cookies: &[],
+        json_body,
+        raw_body,
+    };
+    evaluate_assertions_with_context(assertions, &ctx)
+}
+
+fn evaluate_assertions_with_context(
+    assertions: &[BruAssertion],
+    ctx: &EvalContext<'_>,
+) -> Vec<AssertionResult> {
     assertions
         .iter()
         .filter(|a| !a.expr.trim().is_empty())
         .map(|a| {
             let expr = a.expr.trim();
             let expectation = a.expectation.trim();
-            let actual = resolve_expr_value(expr, status, json_body, raw_body);
+            let actual = resolve_expr_value(expr, ctx);
             let passed = check_expectation(&actual, expectation);
             AssertionResult {
                 expr: expr.to_owned(),
@@ -1578,33 +2339,73 @@ pub fn evaluate_assertions(
         .collect()
 }
 
-fn resolve_expr_value(
-    expr: &str,
-    status: u16,
-    json_body: Option<&Value>,
-    raw_body: &str,
-) -> String {
-    if expr == "res.status" {
-        return status.to_string();
+fn navigate_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let normalized = path
+        .trim()
+        .trim_start_matches("$.")
+        .trim_start_matches('$')
+        .trim_start_matches('.');
+    if normalized.is_empty() {
+        return Some(root);
     }
-    if expr == "res.body" {
-        return raw_body.to_owned();
+    let mut curr = root;
+    for raw_seg in normalized.split('.') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        // Support array bracket syntax like `items[0]` or `[0]`
+        if let Some(open) = raw_seg.find('[') {
+            let field = &raw_seg[..open];
+            if !field.is_empty() {
+                curr = curr.get(field)?;
+            }
+            let mut rest = &raw_seg[open..];
+            while let Some(after_open) = rest.strip_prefix('[') {
+                let close = after_open.find(']')?;
+                let idx: usize = after_open[..close].trim().parse().ok()?;
+                curr = curr.get(idx)?;
+                rest = &after_open[close + 1..];
+            }
+        } else if let Ok(idx) = raw_seg.parse::<usize>()
+            && let Some(next) = curr.get(idx)
+        {
+            curr = next;
+        } else {
+            curr = curr.get(raw_seg)?;
+        }
+    }
+    Some(curr)
+}
+
+fn resolve_expr_value(expr: &str, ctx: &EvalContext<'_>) -> String {
+    match expr {
+        "res.status" => return ctx.status.to_string(),
+        "res.time" | "res.responseTime" => return ctx.elapsed_ms.to_string(),
+        "res.size" => return ctx.size_bytes.to_string(),
+        "res.body" => return ctx.raw_body.to_owned(),
+        _ => {}
+    }
+    if let Some(hdr_name) = expr.strip_prefix("res.headers.") {
+        return ctx
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(hdr_name))
+            .map_or_else(|| "undefined".to_owned(), |(_, v)| v.clone());
+    }
+    if let Some(cookie_name) = expr.strip_prefix("res.cookies.") {
+        return ctx
+            .cookies
+            .iter()
+            .find(|c| c.name == cookie_name)
+            .map_or_else(|| "undefined".to_owned(), |c| c.value.clone());
     }
     if let Some(path) = expr.strip_prefix("res.body.") {
-        let Some(mut curr) = json_body else {
+        let Some(root) = ctx.json_body else {
             return "undefined".to_owned();
         };
-        for seg in path.split('.') {
-            if let Ok(idx) = seg.parse::<usize>()
-                && let Some(next) = curr.get(idx)
-            {
-                curr = next;
-            } else if let Some(next) = curr.get(seg) {
-                curr = next;
-            } else {
-                return "undefined".to_owned();
-            }
-        }
+        let Some(curr) = navigate_json_path(root, path) else {
+            return "undefined".to_owned();
+        };
         return match curr {
             Value::Null => "null".to_owned(),
             Value::Bool(b) => b.to_string(),
@@ -1614,6 +2415,53 @@ fn resolve_expr_value(
         };
     }
     "undefined".to_owned()
+}
+
+/// Filters or queries a JSON/text response body using a `JSONPath`-like expression (e.g. `data.items[0]`) or substring search.
+pub fn query_json_body(raw_body: &str, pretty_body: &str, query: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() {
+        return pretty_body.to_owned();
+    }
+    if let Ok(root) = serde_json::from_str::<Value>(raw_body)
+        && let Some(found) = navigate_json_path(&root, q)
+    {
+        return serde_json::to_string_pretty(found).unwrap_or_else(|_| found.to_string());
+    }
+    let needle = q.to_ascii_lowercase();
+    let matched: Vec<&str> = pretty_body
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().contains(&needle))
+        .collect();
+    if matched.is_empty() {
+        format!("(nenhum resultado para '{q}')")
+    } else {
+        matched.join("\n")
+    }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?;
+    let host = authority.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_owned())
+    }
+}
+
+fn extract_url_path(url: &str) -> &str {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let without_query = rest.split('?').next().unwrap_or(rest);
+    without_query
+        .find('/')
+        .map_or("/", |idx| &without_query[idx..])
 }
 
 fn check_expectation(actual: &str, expectation: &str) -> bool {
@@ -1632,8 +2480,22 @@ fn check_expectation(actual: &str, expectation: &str) -> bool {
         actual.contains(strip_quotes(rhs))
     } else if expectation == "isDefined" {
         actual != "undefined" && actual != "null"
+    } else if expectation == "isEmpty" {
+        actual.is_empty() || actual == "[]" || actual == "{}"
     } else if expectation == "isNumber" {
         actual.parse::<f64>().is_ok()
+    } else if let Some(rhs) = expectation.strip_prefix("gte ") {
+        actual
+            .parse::<f64>()
+            .ok()
+            .zip(rhs.trim().parse::<f64>().ok())
+            .is_some_and(|(a, b)| a >= b)
+    } else if let Some(rhs) = expectation.strip_prefix("lte ") {
+        actual
+            .parse::<f64>()
+            .ok()
+            .zip(rhs.trim().parse::<f64>().ok())
+            .is_some_and(|(a, b)| a <= b)
     } else if let Some(rhs) = expectation.strip_prefix("gt ") {
         actual
             .parse::<f64>()
@@ -1903,5 +2765,195 @@ mod tests {
             report.updated_vars.get("token").map(String::as_str),
             Some("secret-jwt-99")
         );
+    }
+
+    #[test]
+    fn imports_openapi_yaml_and_exports_postman_and_openapi() {
+        let yaml_spec = r"
+openapi: 3.0.3
+info:
+  title: CreatingJ Demo API
+servers:
+  - url: https://api.demo.dev
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    CreateUser:
+      type: object
+      properties:
+        name:
+          type: string
+          example: Joao
+        email:
+          type: string
+          format: email
+paths:
+  /users/{id}:
+    get:
+      summary: Buscar usuario
+      tags:
+        - Users
+      parameters:
+        - name: active
+          in: query
+          required: true
+    post:
+      summary: Criar usuario
+      tags:
+        - Users
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUser'
+";
+        let imported = import_openapi_spec(yaml_spec).expect("import yaml openapi");
+        assert_eq!(imported.title, "CreatingJ Demo API");
+        assert_eq!(imported.base_url.as_deref(), Some("https://api.demo.dev"));
+        assert_eq!(imported.requests.len(), 2);
+        let post_req = imported
+            .requests
+            .iter()
+            .find(|r| r.method == HttpMethod::Post)
+            .expect("post req");
+        assert_eq!(post_req.folder, "Users");
+        assert!(post_req.url.contains("{{baseUrl}}/users/{{id}}"));
+        assert!(post_req.body_text.contains("Joao"));
+
+        let pm = export_postman_collection("Demo", &imported.requests);
+        assert!(pm.contains("schema.getpostman.com"));
+        let oa = export_openapi_spec("Demo", &imported.requests);
+        assert!(oa.contains("\"openapi\": \"3.0.3\""));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn supports_cookie_jar_dynamic_vars_pre_actions_and_oauth2() {
+        let mut vars = BTreeMap::new();
+        let actions = vec![
+            PreRequestAction {
+                var_name: "id".to_owned(),
+                op: PreRequestOp::SetVar,
+                expr: "{{$uuid}}".to_owned(),
+            },
+            PreRequestAction {
+                var_name: "sig".to_owned(),
+                op: PreRequestOp::Sha256Hex,
+                expr: "hello".to_owned(),
+            },
+            PreRequestAction {
+                var_name: "b64".to_owned(),
+                op: PreRequestOp::Base64Encode,
+                expr: "creatingj".to_owned(),
+            },
+        ];
+        apply_pre_request_actions(&actions, &mut vars);
+        assert_eq!(vars.get("id").map(String::len), Some(36));
+        assert_eq!(
+            vars.get("sig").map(String::as_str),
+            Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        );
+        assert_eq!(vars.get("b64").map(String::as_str), Some("Y3JlYXRpbmdq"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = thread::spawn(move || {
+            for idx in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut req_bytes = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        req_bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            let cl: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if req_bytes.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let req_txt = String::from_utf8_lossy(&req_bytes);
+                    let resp = match idx {
+                        0 => {
+                            let body = r#"{"access_token":"oa2-tok-77","token_type":"Bearer","expires_in":3600}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        1 => {
+                            let body = r#"{"ok":true}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nSet-Cookie: sid=cookie-xyz; Path=/; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        _ => {
+                            let has_cookie = req_txt.contains("sid=cookie-xyz");
+                            let body = format!(r#"{{"items":[{{"cookieOk":{has_cookie}}}]}}"#);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let tok = fetch_oauth2_token(
+            OAuth2GrantType::ClientCredentials,
+            &format!("{base}/oauth/token"),
+            "cid",
+            "csec",
+            "",
+            "",
+            "read",
+            &BTreeMap::new(),
+        )
+        .expect("oauth2 token");
+        assert_eq!(tok.access_token, "oa2-tok-77");
+
+        let mut jar = CookieJar::default();
+        let r1 = ApiRequest {
+            url: format!("{base}/session"),
+            ..ApiRequest::default()
+        };
+        let resp1 = execute_request_with_cookies(&r1, &BTreeMap::new(), &mut jar).expect("r1");
+        assert_eq!(resp1.set_cookies.len(), 1);
+
+        let r2 = ApiRequest {
+            url: format!("{base}/check"),
+            assertions: vec![BruAssertion {
+                expr: "res.body.items[0].cookieOk".to_owned(),
+                expectation: "eq true".to_owned(),
+            }],
+            ..ApiRequest::default()
+        };
+        let resp2 = execute_request_with_cookies(&r2, &BTreeMap::new(), &mut jar).expect("r2");
+        let _ = handle.join();
+        assert!(resp2.assertion_results[0].passed);
+        assert!(query_json_body(&resp2.raw_body, &resp2.pretty_body, "items[0].cookieOk").contains("true"));
     }
 }
