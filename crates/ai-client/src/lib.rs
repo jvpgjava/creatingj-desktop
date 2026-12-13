@@ -157,6 +157,31 @@ impl CreatingJApiClient {
         conversation_id: &str,
         content: &str,
         cancelled: &AtomicBool,
+        on_event: F,
+    ) -> Result<(), AiClientError>
+    where
+        F: FnMut(SseGenerationEvent),
+    {
+        self.stream_message_with_options(
+            access_token,
+            conversation_id,
+            content,
+            None,
+            None,
+            cancelled,
+            on_event,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_message_with_options<F>(
+        &self,
+        access_token: &str,
+        conversation_id: &str,
+        content: &str,
+        project_id: Option<&str>,
+        assistant_mode: Option<&str>,
+        cancelled: &AtomicBool,
         mut on_event: F,
     ) -> Result<(), AiClientError>
     where
@@ -179,6 +204,8 @@ impl CreatingJApiClient {
             .header("Accept", "text/event-stream")
             .send_json(&SendMessageRequest {
                 content: content.to_owned(),
+                project_id: project_id.map(str::to_owned),
+                assistant_mode: assistant_mode.map(str::to_owned),
             })
             .map_err(|e| AiClientError::Network(redact::redact_secrets(&e.to_string())))?;
 

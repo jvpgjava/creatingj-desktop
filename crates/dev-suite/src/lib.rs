@@ -1,14 +1,29 @@
 pub mod arch_map;
+pub mod browser_e2e;
 pub mod code_quality;
 pub mod database;
 pub mod devtools;
 pub mod docker_ports;
 pub mod log_analyzer;
+pub mod os_automation;
+pub mod perf_tester;
 pub mod pro_ide;
 pub mod route_discovery;
 pub mod updater;
 
 pub use arch_map::{ArchEdge, ArchNode, ArchitectureMap, analyze_workspace_architecture};
+pub use browser_e2e::{
+    BrowserE2eReport, BrowserE2eStep, BrowserStepKind, BrowserStepTrace, build_ai_e2e_debug_prompt,
+    build_locator_resolver_js, detect_installed_browser, run_browser_e2e_suite,
+};
+pub use os_automation::{
+    OsActionKind, OsStepResult, OsTestReport, OsTestStep, OsWindowInfo, capture_screen_png,
+    check_tcp_port, is_blocked_os_shortcut, list_open_windows, run_os_test_steps,
+};
+pub use perf_tester::{
+    LatencyBucket, PerfTestConfig, PerfTestReport, build_ai_perf_analysis_prompt,
+    expand_perf_vars, export_perf_report_csv, export_perf_report_json, run_performance_test,
+};
 
 pub use code_quality::{
     BookmarkItem, EnvDiffEntry, EnvEntryStatus, TodoItem, build_ai_code_review_prompt,
@@ -305,5 +320,89 @@ mod tests {
         let parsed = parse_update_manifest(&manifest, "0.1.0").expect("manifest");
         assert!(parsed.update_available);
         assert_eq!(parsed.latest_version, "0.2.0");
+    }
+
+    #[test]
+    fn playwright_locators_os_guardrails_and_jmeter_perf_engine_work() {
+        assert!(build_locator_resolver_js("testid=login-btn").contains("data-testid"));
+        assert!(build_locator_resolver_js("role=button[name=\"Entrar\"]").contains("button"));
+        assert!(build_locator_resolver_js("text=Dashboard").contains("dashboard"));
+        assert!(build_locator_resolver_js("label=Email").contains("htmlFor"));
+        assert!(build_locator_resolver_js("xpath=//h1").contains("XPathResult"));
+
+        assert!(is_blocked_os_shortcut("alt+f4"));
+        assert!(!is_blocked_os_shortcut("^c"));
+
+        // OS input actions must be blocked unless explicit opt-in is enabled
+        let blocked_report = run_os_test_steps(
+            &[OsTestStep {
+                name: "Clique sem opt-in".to_owned(),
+                kind: OsActionKind::ClickAt,
+                target: "100,100".to_owned(),
+            }],
+            false,
+            None,
+        );
+        assert_eq!(blocked_report.results.len(), 1);
+        assert!(!blocked_report.results[0].passed);
+        assert!(blocked_report.results[0].detail.contains("Bloqueado por segurança"));
+
+        // Local TCP server for real multi-VU JMeter load test + TCP port check
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind perf");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(check_tcp_port(&format!("127.0.0.1:{port}"), 500).expect("tcp check"));
+
+        let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop_srv);
+        let _ = listener.set_nonblocking(true);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        });
+
+        let expanded = expand_perf_vars("https://x?vu={{$vu}}&i={{$iter}}&u={{$uuid}}", 3, 7);
+        assert!(expanded.contains("vu=3&i=7&u="));
+
+        let cfg = PerfTestConfig {
+            name: "Local Perf".to_owned(),
+            method: creatingj_http_client::HttpMethod::Get,
+            url: format!("http://127.0.0.1:{port}/ping?vu={{{{$vu}}}}"),
+            virtual_users: 3,
+            duration_secs: 1,
+            ramp_up_secs: 0,
+            think_time_ms: 10,
+            expected_status: 200,
+            sla_max_p95_ms: 2_000.0,
+            sla_max_error_pct: 5.0,
+            sla_min_rps: 1.0,
+            ..PerfTestConfig::default()
+        };
+        let report = run_performance_test(&cfg, None).expect("perf run");
+        stop_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert!(report.total_requests >= 3);
+        assert!(report.success_count >= 3);
+        assert!(report.sla_passed);
+        assert_eq!(report.histogram.len(), 8);
+        assert!(export_perf_report_json(&report).contains("Local Perf"));
+        assert!(export_perf_report_csv(&report).contains("Local Perf"));
+        assert!(build_ai_perf_analysis_prompt(&report).contains("p95="));
     }
 }

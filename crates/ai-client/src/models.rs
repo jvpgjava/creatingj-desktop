@@ -98,6 +98,10 @@ pub struct ConversationsPage {
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageRequest {
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -16,6 +16,34 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatAssistantMode {
+    #[default]
+    Default,
+    Edu,
+    Architect,
+}
+
+impl ChatAssistantMode {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Edu, Self::Architect];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Padrão",
+            Self::Edu => "EDU",
+            Self::Architect => "Arquiteto",
+        }
+    }
+
+    pub fn api_code(self) -> &'static str {
+        match self {
+            Self::Default => "DEFAULT",
+            Self::Edu => "EDU",
+            Self::Architect => "ARCHITECT",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessageItem {
     pub role: String,
@@ -59,6 +87,7 @@ pub struct AiPanelState {
     pub email_input: String,
     pub password_input: String,
     pub include_editor_context: bool,
+    pub assistant_mode: ChatAssistantMode,
     pub busy_auth: bool,
     pub streaming: bool,
     pub active_generation_id: Option<String>,
@@ -80,6 +109,7 @@ impl Default for AiPanelState {
             email_input: String::new(),
             password_input: String::new(),
             include_editor_context: true,
+            assistant_mode: ChatAssistantMode::Default,
             busy_auth: false,
             streaming: false,
             active_generation_id: None,
@@ -368,6 +398,7 @@ impl AiPanelState {
 
         let api_url = cfg.api_base_url.clone();
         let existing_conv = self.active_conversation_id.clone();
+        let mode_code = self.assistant_mode.api_code().to_owned();
 
         thread::spawn(move || {
             let res = CreatingJApiClient::new(&api_url).and_then(|api| {
@@ -390,7 +421,14 @@ impl AiPanelState {
 
                 let mut total_tokens = None;
                 let mut sent_gen = false;
-                api.stream_message(&session.access_token, &conv_id, &effective, &cancel, |ev| {
+                api.stream_message_with_options(
+                    &session.access_token,
+                    &conv_id,
+                    &effective,
+                    None,
+                    Some(&mode_code),
+                    &cancel,
+                    |ev| {
                     if !sent_gen && !ev.generation_id.is_empty() {
                         sent_gen = true;
                         let _ = tx.send(AiWorkerEvent::GenerationStarted(ev.generation_id));
@@ -846,13 +884,39 @@ fn render_ai_composer(
                 ui.add_space(3.0);
             }
 
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Modo:")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                for mode in ChatAssistantMode::ALL {
+                    let selected = state.assistant_mode == mode;
+                    if ui
+                        .selectable_label(selected, RichText::new(mode.label()).small())
+                        .clicked()
+                    {
+                        state.assistant_mode = mode;
+                    }
+                }
+            });
+            ui.add_space(3.0);
+
+            let hint = match state.assistant_mode {
+                ChatAssistantMode::Default => "Pergunte ou peça uma refatoração...",
+                ChatAssistantMode::Edu => "Modo EDU: pergunte sobre o produto, fluxo ou stack...",
+                ChatAssistantMode::Architect => {
+                    "Modo Arquiteto: peça arquitetura, Design Patterns ou Design System..."
+                }
+            };
+
             ui.add_enabled(
                 !state.streaming,
                 TextEdit::multiline(&mut state.prompt_input)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .frame(Frame::NONE)
-                    .hint_text("Pergunte ou peça uma refatoração..."),
+                    .hint_text(hint),
             );
 
             ui.add_space(6.0);

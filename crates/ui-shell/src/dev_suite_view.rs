@@ -1,21 +1,26 @@
 use crate::design_system::{ds_panel_tab, ds_primary_button, ds_secondary_button};
 use crate::to_color;
 use creatingj_dev_suite::{
-    ArchitectureMap, BookmarkItem, DbConnection, DbEngine, DbTableInfo, DiscoveredRoute,
-    DockerContainer, DockerImage, E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry,
-    EnvEntryStatus, FreeDiffKind, GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry,
-    LogAnalysisReport, LogSeverity, QueryResult, RenamePreviewHit, TodoItem, UpdateCheckResult,
-    DEFAULT_UPDATE_MANIFEST_URL, STUDIO_CURRENT_VERSION, analyze_logs_and_stacktraces,
-    analyze_workspace_architecture, apply_symbol_rename, base64_decode, base64_encode,
-    build_ai_code_review_prompt, build_ai_log_fix_prompt, build_ai_sql_prompt, check_for_updates,
-    checkout_github_pr, compute_free_diff, decode_jwt, detect_github_repo, discover_code_routes,
-    docker_compose_action, docker_container_action, docker_container_logs,
-    download_and_launch_update, execute_query, explain_cron, export_result_csv,
-    export_result_json, fetch_github_issues, fetch_github_prs, format_unix_iso, has_docker_compose,
-    is_sensitive_env_key, kill_process_by_pid, list_docker_containers, list_docker_images,
-    list_local_ports, list_tables, load_workspace_env_diff, new_uuid_v4, preview_symbol_rename,
-    run_e2e_flow, save_workspace_env, scan_workspace_todos, sha256_hex, test_regex, unix_now_secs,
-    url_decode, url_encode,
+    ArchitectureMap, BookmarkItem, BrowserE2eReport, BrowserE2eStep, BrowserStepKind,
+    DbConnection, DbEngine, DbTableInfo, DiscoveredRoute, DockerContainer, DockerImage,
+    E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry, EnvEntryStatus, FreeDiffKind,
+    GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry, LogAnalysisReport, LogSeverity,
+    OsActionKind, OsTestReport, OsTestStep, OsWindowInfo, PerfTestConfig, PerfTestReport,
+    QueryResult, RenamePreviewHit, TodoItem, UpdateCheckResult, DEFAULT_UPDATE_MANIFEST_URL,
+    STUDIO_CURRENT_VERSION, analyze_logs_and_stacktraces, analyze_workspace_architecture,
+    apply_symbol_rename, base64_decode, base64_encode, build_ai_code_review_prompt,
+    build_ai_e2e_debug_prompt, build_ai_log_fix_prompt, build_ai_perf_analysis_prompt,
+    build_ai_sql_prompt, capture_screen_png, check_for_updates, checkout_github_pr,
+    compute_free_diff, decode_jwt, detect_github_repo, detect_installed_browser,
+    discover_code_routes, docker_compose_action, docker_container_action, docker_container_logs,
+    download_and_launch_update, execute_query, explain_cron, export_perf_report_csv,
+    export_perf_report_json, export_result_csv, export_result_json, fetch_github_issues,
+    fetch_github_prs, format_unix_iso, has_docker_compose, is_sensitive_env_key,
+    kill_process_by_pid, list_docker_containers, list_docker_images, list_local_ports,
+    list_open_windows, list_tables, load_workspace_env_diff, new_uuid_v4, preview_symbol_rename,
+    run_browser_e2e_suite, run_e2e_flow, run_os_test_steps, run_performance_test,
+    save_workspace_env, scan_workspace_todos, sha256_hex, test_regex, unix_now_secs, url_decode,
+    url_encode,
 };
 use creatingj_http_client::HttpMethod;
 use creatingj_settings::ThemePalette;
@@ -26,6 +31,8 @@ use eframe::egui::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -39,6 +46,7 @@ pub enum DevSuiteSection {
     DevTools,
     EnvQuality,
     ProE2e,
+    Performance,
     Updater,
 }
 
@@ -59,6 +67,8 @@ pub enum ProSubTab {
     Rename,
     GitHub,
     E2e,
+    BrowserE2e,
+    OsTesting,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +98,11 @@ enum DevSuiteWorkerMsg {
     },
     GitHubCheckout(Result<String, String>),
     E2eDone(E2eFlowReport),
+    BrowserE2eDone(Result<BrowserE2eReport, String>),
+    OsWindowsLoaded(Result<Vec<OsWindowInfo>, String>),
+    OsTestDone(OsTestReport),
+    OsScreenshotDone(Result<PathBuf, String>),
+    PerfDone(Result<PerfTestReport, String>),
     UpdateCheck(Result<UpdateCheckResult, String>),
     UpdateDownload(Result<PathBuf, String>),
 }
@@ -150,6 +165,20 @@ pub struct DevSuiteState {
     pub gh_error: Option<String>,
     pub e2e_steps: Vec<E2eFlowStep>,
     pub e2e_report: Option<E2eFlowReport>,
+    pub browser_e2e_steps: Vec<BrowserE2eStep>,
+    pub browser_e2e_headless: bool,
+    pub browser_e2e_report: Option<BrowserE2eReport>,
+    pub browser_e2e_error: Option<String>,
+    pub os_allow_input: bool,
+    pub os_windows: Vec<OsWindowInfo>,
+    pub os_steps: Vec<OsTestStep>,
+    pub os_report: Option<OsTestReport>,
+    pub os_error: Option<String>,
+    // 9. Performance / Load Tester (JMeter-like)
+    pub perf_config: PerfTestConfig,
+    pub perf_report: Option<PerfTestReport>,
+    pub perf_error: Option<String>,
+    pub perf_cancel: Option<Arc<AtomicBool>>,
     pub discovered_routes: Vec<DiscoveredRoute>,
     pub route_filter: String,
     // 6. Log & Stacktrace Analyzer
@@ -218,6 +247,28 @@ impl Default for DevSuiteState {
             gh_error: None,
             e2e_steps: vec![E2eFlowStep::default()],
             e2e_report: None,
+            browser_e2e_steps: vec![
+                BrowserE2eStep::default(),
+                BrowserE2eStep {
+                    name: "Capturar tela inicial".to_owned(),
+                    kind: BrowserStepKind::Screenshot,
+                    locator_or_target: String::new(),
+                    value: "home".to_owned(),
+                    timeout_ms: 5_000,
+                },
+            ],
+            browser_e2e_headless: true,
+            browser_e2e_report: None,
+            browser_e2e_error: None,
+            os_allow_input: false,
+            os_windows: Vec::new(),
+            os_steps: vec![OsTestStep::default()],
+            os_report: None,
+            os_error: None,
+            perf_config: PerfTestConfig::default(),
+            perf_report: None,
+            perf_error: None,
+            perf_cancel: None,
             discovered_routes: Vec::new(),
             route_filter: String::new(),
             log_input: String::new(),
@@ -365,6 +416,81 @@ impl DevSuiteState {
                         Some(DevSuiteAction::Notice(format!(
                             "Fluxo E2E concluído: {ok}/{total} passos OK ({ms} ms)."
                         )))
+                    }
+                    DevSuiteWorkerMsg::BrowserE2eDone(res) => match res {
+                        Ok(report) => {
+                            let ok = report.passed_count();
+                            let total = report.traces.len();
+                            let ms = report.total_ms;
+                            self.browser_e2e_report = Some(report);
+                            self.browser_e2e_error = None;
+                            Some(DevSuiteAction::Notice(format!(
+                                "Browser E2E (CDP): {ok}/{total} passos OK ({ms} ms)."
+                            )))
+                        }
+                        Err(e) => {
+                            self.browser_e2e_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Erro Browser E2E: {e}")))
+                        }
+                    },
+                    DevSuiteWorkerMsg::OsWindowsLoaded(res) => match res {
+                        Ok(wins) => {
+                            let n = wins.len();
+                            self.os_windows = wins;
+                            self.os_error = None;
+                            Some(DevSuiteAction::Notice(format!(
+                                "{n} janela(s) ativa(s) no PC listadas."
+                            )))
+                        }
+                        Err(e) => {
+                            self.os_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Erro listar janelas: {e}")))
+                        }
+                    },
+                    DevSuiteWorkerMsg::OsTestDone(report) => {
+                        let ok = report.results.iter().filter(|r| r.passed).count();
+                        let total = report.results.len();
+                        let ms = report.total_ms;
+                        self.os_report = Some(report);
+                        self.os_error = None;
+                        Some(DevSuiteAction::Notice(format!(
+                            "Testes PC/SO concluídos: {ok}/{total} OK ({ms} ms)."
+                        )))
+                    }
+                    DevSuiteWorkerMsg::OsScreenshotDone(res) => match res {
+                        Ok(p) => Some(DevSuiteAction::Notice(format!(
+                            "Screenshot da tela salvo em {}",
+                            p.display()
+                        ))),
+                        Err(e) => {
+                            self.os_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Erro screenshot PC: {e}")))
+                        }
+                    },
+                    DevSuiteWorkerMsg::PerfDone(res) => {
+                        self.perf_cancel = None;
+                        match res {
+                            Ok(report) => {
+                                let msg = format!(
+                                    "Carga concluída: {:.1} req/s · P95 {:.1} ms · Erros {:.2}% ({})",
+                                    report.rps,
+                                    report.p95_ms,
+                                    report.error_rate_pct,
+                                    if report.sla_passed {
+                                        "SLA OK"
+                                    } else {
+                                        "SLA FALHOU"
+                                    }
+                                );
+                                self.perf_report = Some(report);
+                                self.perf_error = None;
+                                Some(DevSuiteAction::Notice(msg))
+                            }
+                            Err(e) => {
+                                self.perf_error = Some(e.clone());
+                                Some(DevSuiteAction::Notice(format!("Erro Performance: {e}")))
+                            }
+                        }
                     }
                     DevSuiteWorkerMsg::UpdateCheck(res) => match res {
                         Ok(info) => {
@@ -587,6 +713,7 @@ pub fn render_database_sidebar(
 }
 
 /// Renders the `DevSuite` left sidebar (quick launcher across Docker/Ports, `DevTools`, `.env`/TODOs, Pro/E2E).
+#[allow(clippy::too_many_lines)]
 pub fn render_dev_suite_sidebar(
     ui: &mut egui::Ui,
     state: &mut DevSuiteState,
@@ -637,7 +764,12 @@ pub fn render_dev_suite_sidebar(
         (
             DevSuiteSection::ProE2e,
             "Pro IDE & E2E",
-            "Rotas, Rename Global, GitHub PRs, E2E",
+            "Rotas, Browser E2E (CDP), PC/SO, PRs",
+        ),
+        (
+            DevSuiteSection::Performance,
+            "Performance (JMeter)",
+            "Carga multi-VU, RPS, P95/P99, SLA",
         ),
         (
             DevSuiteSection::Updater,
@@ -718,7 +850,8 @@ pub fn render_dev_suite_workbench(
                     (DevSuiteSection::LogAnalyzer, "Logs"),
                     (DevSuiteSection::DevTools, "DevTools"),
                     (DevSuiteSection::EnvQuality, ".env/TODOs"),
-                    (DevSuiteSection::ProE2e, "Rotas/Pro/E2E"),
+                    (DevSuiteSection::ProE2e, "E2E/Browser/PC"),
+                    (DevSuiteSection::Performance, "Perf (JMeter)"),
                     (DevSuiteSection::Updater, "Atualizar"),
                 ] {
                     if ds_panel_tab(ui, state.section == sec, lbl, palette).clicked() {
@@ -751,6 +884,9 @@ pub fn render_dev_suite_workbench(
         }
         DevSuiteSection::ProE2e => {
             render_pro_e2e_workbench(ui, state, workspace_root, palette, &mut action);
+        }
+        DevSuiteSection::Performance => {
+            render_performance_workbench(ui, state, palette, &mut action);
         }
         DevSuiteSection::Updater => {
             render_updater_workbench(ui, state, palette);
@@ -1537,7 +1673,9 @@ fn render_pro_e2e_workbench(
             (ProSubTab::CodeRoutes, "Rotas do Código → API"),
             (ProSubTab::Rename, "Rename Symbol (Projeto)"),
             (ProSubTab::GitHub, "GitHub PRs & Issues"),
-            (ProSubTab::E2e, "Runner E2E Integrado"),
+            (ProSubTab::E2e, "E2E API / CLI"),
+            (ProSubTab::BrowserE2e, "Browser E2E (Playwright)"),
+            (ProSubTab::OsTesting, "Testes PC / SO"),
         ] {
             if ds_panel_tab(ui, state.pro_tab == tab, lbl, palette).clicked() {
                 state.pro_tab = tab;
@@ -1930,6 +2068,12 @@ fn render_pro_e2e_workbench(
             if let Some(i) = rm_idx {
                 state.e2e_steps.remove(i);
             }
+        }
+        ProSubTab::BrowserE2e => {
+            render_browser_e2e_subtab(ui, state, workspace_root, palette, action);
+        }
+        ProSubTab::OsTesting => {
+            render_os_testing_subtab(ui, state, workspace_root, palette);
         }
     }
 }
@@ -2488,4 +2632,569 @@ fn render_updater_workbench(
 
 pub fn build_review_prompt_helper(branch: &str, origin: Option<&str>, diff: &str) -> String {
     build_ai_code_review_prompt(branch, origin, diff)
+}
+
+// ---------------------------------------------------------------------------
+// 9. Browser E2E (Playwright-Native CDP) & OS/PC Testing Subtabs
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn render_browser_e2e_subtab(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    workspace_root: Option<&Path>,
+    palette: ThemePalette,
+    action: &mut Option<DevSuiteAction>,
+) {
+    let browser_info = detect_installed_browser().map_or_else(
+        || "Nenhum navegador Chromium detectado (defina CREATINGJ_BROWSER_PATH)".to_owned(),
+        |p| format!("Motor CDP nativo pronto: {}", p.display()),
+    );
+    ui.label(
+        RichText::new(browser_info)
+            .small()
+            .color(to_color(palette.text_muted)),
+    );
+    ui.add_space(4.0);
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("+ Passo Browser").clicked() {
+            state.browser_e2e_steps.push(BrowserE2eStep {
+                name: format!("Passo {}", state.browser_e2e_steps.len() + 1),
+                kind: BrowserStepKind::AssertVisible,
+                locator_or_target: "role=button[name=\"Entrar\"]".to_owned(),
+                value: String::new(),
+                timeout_ms: 8_000,
+            });
+        }
+        ui.checkbox(&mut state.browser_e2e_headless, "Headless (oculto)");
+        if ds_primary_button(
+            ui,
+            if state.busy {
+                "Executando Browser E2E..."
+            } else {
+                "Rodar Browser E2E"
+            },
+            !state.busy && !state.browser_e2e_steps.is_empty(),
+            false,
+            palette,
+        )
+        .clicked()
+        {
+            let steps = state.browser_e2e_steps.clone();
+            let headless = state.browser_e2e_headless;
+            let root = workspace_root.map(Path::to_path_buf);
+            state.spawn_job(ui.ctx().clone(), move || {
+                DevSuiteWorkerMsg::BrowserE2eDone(run_browser_e2e_suite(
+                    &steps,
+                    headless,
+                    root.as_deref(),
+                ))
+            });
+        }
+        if let Some(report) = &state.browser_e2e_report
+            && !report.all_passed()
+            && ds_secondary_button(ui, "Depurar Falha com IA", true, palette).clicked()
+        {
+            *action = Some(DevSuiteAction::SendAiPrompt(build_ai_e2e_debug_prompt(
+                report,
+            )));
+        }
+    });
+
+    ui.label(
+        RichText::new(
+            "Locators estilo Playwright: css=... | testid=... | role=button[name=\"Entrar\"] | text=... | label=... | xpath=...",
+        )
+        .small()
+        .color(to_color(palette.text_muted)),
+    );
+    if let Some(err) = &state.browser_e2e_error {
+        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+    }
+    ui.add_space(4.0);
+
+    let mut rm_idx = None;
+    ScrollArea::vertical()
+        .id_salt("cj_browser_e2e_scroll")
+        .show(ui, |ui| {
+            for (i, step) in state.browser_e2e_steps.iter_mut().enumerate() {
+                Frame::new()
+                    .fill(to_color(palette.bg_elevated))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut step.name)
+                                    .desired_width(140.0)
+                                    .hint_text("Nome do passo"),
+                            );
+                            egui::ComboBox::from_id_salt(("cj_be2e_kind", i))
+                                .selected_text(step.kind.label())
+                                .show_ui(ui, |ui| {
+                                    for k in BrowserStepKind::ALL {
+                                        ui.selectable_value(&mut step.kind, k, k.label());
+                                    }
+                                });
+                            if ui.small_button("X").clicked() {
+                                rm_idx = Some(i);
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut step.locator_or_target)
+                                    .desired_width(280.0)
+                                    .hint_text(match step.kind {
+                                        BrowserStepKind::Navigate | BrowserStepKind::AssertUrl => {
+                                            "URL (ex.: http://localhost:4200)"
+                                        }
+                                        BrowserStepKind::SetViewport => {
+                                            "1440x900 | tablet | mobile"
+                                        }
+                                        BrowserStepKind::EvalJs => "Expressão JS (ex.: document.title)",
+                                        _ => "Locator (css=, testid=, role=, text=, label=)",
+                                    }),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut step.value)
+                                    .desired_width(180.0)
+                                    .hint_text("Valor / texto / tecla / tag PNG"),
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            if let Some(report) = &state.browser_e2e_report {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "Trace Browser E2E: {}/{} OK · {} ms · Console errs: {} · Network fails: {}",
+                        report.passed_count(),
+                        report.traces.len(),
+                        report.total_ms,
+                        report.console_errors.len(),
+                        report.network_failures.len()
+                    ))
+                    .strong()
+                    .color(to_color(if report.all_passed() {
+                        palette.success
+                    } else {
+                        palette.danger
+                    })),
+                );
+                for tr in &report.traces {
+                    let col = if tr.passed {
+                        to_color(palette.success)
+                    } else {
+                        to_color(palette.danger)
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "[{}] {} ({}) · {} ms — {}",
+                            if tr.passed { "PASS" } else { "FAIL" },
+                            tr.step_name,
+                            tr.kind.label(),
+                            tr.elapsed_ms,
+                            tr.detail
+                        ))
+                        .monospace()
+                        .small()
+                        .color(col),
+                    );
+                }
+                for ce in report.console_errors.iter().take(5) {
+                    ui.label(
+                        RichText::new(format!("Console error: {ce}"))
+                            .small()
+                            .color(to_color(palette.warning)),
+                    );
+                }
+            }
+        });
+    if let Some(i) = rm_idx {
+        state.browser_e2e_steps.remove(i);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_os_testing_subtab(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    workspace_root: Option<&Path>,
+    palette: ThemePalette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ds_secondary_button(ui, "Listar Janelas do PC", !state.busy, palette).clicked() {
+            state.spawn_job(ui.ctx().clone(), || {
+                DevSuiteWorkerMsg::OsWindowsLoaded(list_open_windows())
+            });
+        }
+        if ds_secondary_button(ui, "Screenshot Tela Agora", !state.busy, palette).clicked() {
+            let dir = workspace_root.map_or_else(
+                || std::env::temp_dir().join("creatingj-os-captures"),
+                |r| r.join(".creatingj").join("os-captures"),
+            );
+            state.spawn_job(ui.ctx().clone(), move || {
+                DevSuiteWorkerMsg::OsScreenshotDone(capture_screen_png(&dir, "manual"))
+            });
+        }
+        if ui.small_button("+ Passo PC/SO").clicked() {
+            state.os_steps.push(OsTestStep::default());
+        }
+        if ds_primary_button(
+            ui,
+            if state.busy {
+                "Executando no PC..."
+            } else {
+                "Rodar Testes PC/SO"
+            },
+            !state.busy && !state.os_steps.is_empty(),
+            false,
+            palette,
+        )
+        .clicked()
+        {
+            let steps = state.os_steps.clone();
+            let allow = state.os_allow_input;
+            let root = workspace_root.map(Path::to_path_buf);
+            state.spawn_job(ui.ctx().clone(), move || {
+                DevSuiteWorkerMsg::OsTestDone(run_os_test_steps(&steps, allow, root.as_deref()))
+            });
+        }
+    });
+
+    ui.checkbox(
+        &mut state.os_allow_input,
+        "Autorizar controle de mouse/teclado do PC (opt-in de segurança)",
+    );
+    if let Some(err) = &state.os_error {
+        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+    }
+    ui.add_space(4.0);
+
+    let mut rm_idx = None;
+    ScrollArea::vertical()
+        .id_salt("cj_os_test_scroll")
+        .show(ui, |ui| {
+            for (i, step) in state.os_steps.iter_mut().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut step.name)
+                            .desired_width(130.0)
+                            .hint_text("Nome"),
+                    );
+                    egui::ComboBox::from_id_salt(("cj_os_kind", i))
+                        .selected_text(step.kind.label())
+                        .show_ui(ui, |ui| {
+                            for k in OsActionKind::ALL {
+                                ui.selectable_value(&mut step.kind, k, k.label());
+                            }
+                        });
+                    ui.add(
+                        TextEdit::singleline(&mut step.target)
+                            .desired_width(220.0)
+                            .hint_text("127.0.0.1:8080 | processo | janela | x,y | texto"),
+                    );
+                    if ui.small_button("X").clicked() {
+                        rm_idx = Some(i);
+                    }
+                });
+            }
+
+            if let Some(report) = &state.os_report {
+                ui.separator();
+                for r in &report.results {
+                    let col = if r.passed {
+                        to_color(palette.success)
+                    } else {
+                        to_color(palette.danger)
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "[{}] {} ({} ms) — {}",
+                            if r.passed { "PASS" } else { "FAIL" },
+                            r.step_name,
+                            r.elapsed_ms,
+                            r.detail
+                        ))
+                        .monospace()
+                        .small()
+                        .color(col),
+                    );
+                }
+            }
+
+            if !state.os_windows.is_empty() {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Janelas abertas ({})", state.os_windows.len()))
+                        .strong()
+                        .small(),
+                );
+                for w in state.os_windows.iter().take(25) {
+                    ui.label(
+                        RichText::new(format!("[PID {}] {} — {}", w.pid, w.process_name, w.title))
+                            .monospace()
+                            .small()
+                            .color(to_color(palette.text_muted)),
+                    );
+                }
+            }
+        });
+    if let Some(i) = rm_idx {
+        state.os_steps.remove(i);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Performance & Load Testing Workbench (JMeter / k6 Native in Rust)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn render_performance_workbench(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    palette: ThemePalette,
+    action: &mut Option<DevSuiteAction>,
+) {
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Motor de Testes de Performance & Carga (Estilo JMeter — Rust Nativo)")
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("cj_perf_method")
+                    .selected_text(state.perf_config.method.as_str())
+                    .width(78.0)
+                    .show_ui(ui, |ui| {
+                        for m in HttpMethod::ALL {
+                            ui.selectable_value(&mut state.perf_config.method, m, m.as_str());
+                        }
+                    });
+                ui.add(
+                    TextEdit::singleline(&mut state.perf_config.url)
+                        .desired_width(360.0)
+                        .hint_text("https://sua-api.com/endpoint (aceita {{$vu}}, {{$iter}}, {{$uuid}})"),
+                );
+                if state.perf_cancel.is_some() {
+                    if ds_secondary_button(ui, "Cancelar Carga", true, palette).clicked()
+                        && let Some(flag) = &state.perf_cancel
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                } else if ds_primary_button(
+                    ui,
+                    "Iniciar Teste de Carga",
+                    !state.busy && !state.perf_config.url.trim().is_empty(),
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
+                    let cfg = state.perf_config.clone();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    state.perf_cancel = Some(Arc::clone(&cancel));
+                    state.spawn_job(ui.ctx().clone(), move || {
+                        DevSuiteWorkerMsg::PerfDone(run_performance_test(&cfg, Some(cancel)))
+                    });
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("VUs:");
+                ui.add(egui::DragValue::new(&mut state.perf_config.virtual_users).range(1..=200));
+                ui.label("Duração (s):");
+                ui.add(egui::DragValue::new(&mut state.perf_config.duration_secs).range(1..=300));
+                ui.label("Ramp-up (s):");
+                ui.add(egui::DragValue::new(&mut state.perf_config.ramp_up_secs).range(0..=60));
+                ui.label("Think (ms):");
+                ui.add(egui::DragValue::new(&mut state.perf_config.think_time_ms).range(0..=5000));
+                ui.label("Status esp.:");
+                ui.add(
+                    egui::DragValue::new(&mut state.perf_config.expected_status).range(0..=599),
+                );
+                ui.label("SLA P95 (ms):");
+                ui.add(
+                    egui::DragValue::new(&mut state.perf_config.sla_max_p95_ms)
+                        .range(0.0..=30_000.0)
+                        .speed(10.0),
+                );
+                ui.label("SLA Erro (%):");
+                ui.add(
+                    egui::DragValue::new(&mut state.perf_config.sla_max_error_pct)
+                        .range(0.0..=100.0)
+                        .speed(0.5),
+                );
+            });
+
+            if matches!(
+                state.perf_config.method,
+                HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
+            ) {
+                ui.add_space(4.0);
+                ui.add(
+                    TextEdit::multiline(&mut state.perf_config.body_json)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Body JSON opcional (suporta {{$uuid}}, {{$randomInt}}, {{$vu}})"),
+                );
+            }
+        });
+
+    if let Some(err) = &state.perf_error {
+        ui.add_space(4.0);
+        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+    }
+
+    if let Some(report) = state.perf_report.clone() {
+        ui.add_space(8.0);
+        ScrollArea::vertical()
+            .id_salt("cj_perf_report_scroll")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let sla_col = if report.sla_passed {
+                        to_color(palette.success)
+                    } else {
+                        to_color(palette.danger)
+                    };
+                    ui.label(
+                        RichText::new(if report.sla_passed {
+                            "SLA APROVADO"
+                        } else {
+                            "SLA REPROVADO"
+                        })
+                        .strong()
+                        .color(sla_col),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "· {:.1} req/s · {} reqs ({:.2}% erro) · {:.1} KB/s · {:.1}s",
+                            report.rps,
+                            report.total_requests,
+                            report.error_rate_pct,
+                            report.throughput_kb_s,
+                            report.elapsed_secs
+                        ))
+                        .monospace(),
+                    );
+                    if ds_secondary_button(ui, "Analisar Gargalo com IA", true, palette).clicked() {
+                        *action = Some(DevSuiteAction::SendAiPrompt(
+                            build_ai_perf_analysis_prompt(&report),
+                        ));
+                    }
+                    if ui.small_button("Copiar JSON").clicked() {
+                        ui.ctx().copy_text(export_perf_report_json(&report));
+                        *action = Some(DevSuiteAction::Notice(
+                            "Relatório de performance (JSON) copiado.".to_owned(),
+                        ));
+                    }
+                    if ui.small_button("Copiar CSV").clicked() {
+                        ui.ctx().copy_text(export_perf_report_csv(&report));
+                        *action = Some(DevSuiteAction::Notice(
+                            "Relatório de performance (CSV) copiado.".to_owned(),
+                        ));
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Latências (ms): min={:.1} | avg={:.1} | P50={:.1} | P90={:.1} | P95={:.1} | P99={:.1} | max={:.1}",
+                        report.min_ms,
+                        report.avg_ms,
+                        report.p50_ms,
+                        report.p90_ms,
+                        report.p95_ms,
+                        report.p99_ms,
+                        report.max_ms
+                    ))
+                    .monospace()
+                    .small(),
+                );
+
+                for fail in &report.sla_failures {
+                    ui.label(
+                        RichText::new(format!("! {fail}"))
+                            .small()
+                            .color(to_color(palette.danger)),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Histograma de Latência").strong().small());
+                let max_bucket = report
+                    .histogram
+                    .iter()
+                    .map(|b| b.count)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                for bucket in &report.histogram {
+                    let frac = (bucket.count as f32) / (max_bucket as f32);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{:>9}", bucket.label))
+                                .monospace()
+                                .small(),
+                        );
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(220.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(3),
+                            to_color(palette.bg_panel),
+                        );
+                        if frac > 0.0 {
+                            let bar = egui::Rect::from_min_size(
+                                rect.min,
+                                vec2((rect.width() * frac).max(3.0), rect.height()),
+                            );
+                            ui.painter().rect_filled(
+                                bar,
+                                CornerRadius::same(3),
+                                to_color(palette.accent),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{}", bucket.count))
+                                .monospace()
+                                .small()
+                                .color(to_color(palette.text_muted)),
+                        );
+                    });
+                }
+
+                if !report.status_counts.is_empty() {
+                    ui.add_space(6.0);
+                    let codes: Vec<String> = report
+                        .status_counts
+                        .iter()
+                        .map(|(k, v)| format!("HTTP {k}: {v}"))
+                        .collect();
+                    ui.label(
+                        RichText::new(format!("Distribuição HTTP: {}", codes.join(" · ")))
+                            .monospace()
+                            .small(),
+                    );
+                }
+                for err in &report.sample_errors {
+                    ui.label(
+                        RichText::new(format!("Erro: {err}"))
+                            .small()
+                            .color(to_color(palette.warning)),
+                    );
+                }
+            });
+    }
 }
