@@ -1,4 +1,4 @@
-use crate::design_system::{ds_kbd_chip, ds_modal_frame};
+use crate::design_system::{ds_kbd_chip, ds_modal_frame, ds_primary_button, ds_secondary_button};
 use crate::tasks_view::WorkspaceTask;
 use crate::to_color;
 use creatingj_search::quick_find_files;
@@ -1130,52 +1130,19 @@ fn render_settings_modal(
                 ui.checkbox(&mut settings.editor.show_minimap, "Mostrar Minimapa");
                 ui.checkbox(&mut settings.editor.show_inline_blame, "Git Blame inline");
             });
-            ui.separator();
-
-            ui.label(RichText::new("Servidor CreatingJ Backend").strong().small());
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings_api_input)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("https://api-creatingj.jgnx.com.br"),
-            );
-            ui.label(
-                RichText::new("URL Web (opcional, apenas para login PKCE):")
-                    .small()
-                    .color(to_color(palette.text_muted)),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings_web_input)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("http://localhost:4200"),
-            );
 
             if let Some(err) = &state.settings_error {
+                ui.add_space(4.0);
                 ui.label(RichText::new(err).small().color(to_color(palette.danger)));
             }
 
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Salvar em studio-settings.json").clicked() {
-                    let prev_api = settings.platform.api_base_url.clone();
-                    let prev_web = settings.platform.web_app_url.clone();
-                    state
-                        .settings_api_input
-                        .trim()
-                        .clone_into(&mut settings.platform.api_base_url);
-                    state
-                        .settings_web_input
-                        .trim()
-                        .clone_into(&mut settings.platform.web_app_url);
-                    if let Err(err) = settings.validate() {
-                        settings.platform.api_base_url = prev_api;
-                        settings.platform.web_app_url = prev_web;
-                        state.settings_error = Some(err.to_string());
-                    } else {
-                        action = Some(PaletteAction::SaveSettings);
-                        close_now = true;
-                    }
+                if ds_primary_button(ui, "Salvar", true, false, palette).clicked() {
+                    action = Some(PaletteAction::SaveSettings);
+                    close_now = true;
                 }
-                if ui.button("Fechar").clicked() {
+                if ds_secondary_button(ui, "Fechar", true, palette).clicked() {
                     close_now = true;
                 }
             });

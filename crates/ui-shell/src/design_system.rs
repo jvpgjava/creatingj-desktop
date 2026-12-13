@@ -30,6 +30,105 @@ pub enum SmallIcon {
     NewFolder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockToggleKind {
+    LeftSidebar,
+    BottomPanel,
+    RightAi,
+}
+
+/// Floating modular card container (`JetBrains` Islands UI style).
+pub fn ds_island_frame(palette: ThemePalette, is_editor: bool, pad: i8) -> Frame {
+    Frame::new()
+        .fill(to_color(if is_editor {
+            palette.bg_editor
+        } else {
+            palette.bg_panel
+        }))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(pad))
+}
+
+/// VS Code Dark Modern top-right dock visibility toggle icon (Left / Bottom / Right).
+pub fn ds_dock_toggle_button(
+    ui: &mut egui::Ui,
+    kind: DockToggleKind,
+    active: bool,
+    tooltip: &str,
+    palette: ThemePalette,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(5), to_color(palette.bg_elevated));
+        }
+        let col = if active {
+            to_color(palette.text_primary)
+        } else if resp.hovered() {
+            to_color(palette.text_primary).linear_multiply(0.85)
+        } else {
+            to_color(palette.text_muted)
+        };
+        let box_rect = Rect::from_center_size(rect.center(), vec2(14.0, 12.0));
+        p.rect_stroke(
+            box_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.2, col),
+            StrokeKind::Middle,
+        );
+        match kind {
+            DockToggleKind::LeftSidebar => {
+                let split_x = box_rect.left() + 4.8;
+                if active {
+                    p.rect_filled(
+                        Rect::from_min_max(box_rect.min, pos2(split_x, box_rect.max.y)),
+                        CornerRadius::same(1),
+                        to_color(palette.accent),
+                    );
+                } else {
+                    p.line_segment(
+                        [pos2(split_x, box_rect.top()), pos2(split_x, box_rect.bottom())],
+                        Stroke::new(1.1, col),
+                    );
+                }
+            }
+            DockToggleKind::BottomPanel => {
+                let split_y = box_rect.bottom() - 4.2;
+                if active {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(box_rect.min.x, split_y), box_rect.max),
+                        CornerRadius::same(1),
+                        to_color(palette.accent),
+                    );
+                } else {
+                    p.line_segment(
+                        [pos2(box_rect.left(), split_y), pos2(box_rect.right(), split_y)],
+                        Stroke::new(1.1, col),
+                    );
+                }
+            }
+            DockToggleKind::RightAi => {
+                let split_x = box_rect.right() - 4.8;
+                if active {
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(split_x, box_rect.min.y), box_rect.max),
+                        CornerRadius::same(1),
+                        to_color(palette.accent),
+                    );
+                } else {
+                    p.line_segment(
+                        [pos2(split_x, box_rect.top()), pos2(split_x, box_rect.bottom())],
+                        Stroke::new(1.1, col),
+                    );
+                }
+            }
+        }
+    }
+    resp.on_hover_text(tooltip)
+}
+
 /// Strips Windows extended-length path prefix (`\\?\`) for clean UI display.
 pub fn display_clean_path(raw: &str) -> String {
     raw.strip_prefix(r"\\?\")
@@ -524,7 +623,7 @@ pub fn ds_small_icon_button(
     resp.on_hover_text(tooltip)
 }
 
-/// Crisp vector Explorer directory row with chevron + folder icon (zero missing glyphs).
+/// Crisp vector Explorer directory row with indent guides + chevron + folder icon.
 pub fn ds_explorer_dir_row(
     ui: &mut egui::Ui,
     depth: usize,
@@ -537,7 +636,14 @@ pub fn ds_explorer_dir_row(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(4), to_color(palette.bg_elevated));
+            p.rect_filled(rect, CornerRadius::same(5), to_color(palette.bg_elevated));
+        }
+        // Subtle VS Code / IntelliJ tree indent guides
+        let guide_stroke = Stroke::new(1.0, to_color(palette.border).linear_multiply(0.7));
+        for level in 0..depth {
+            #[allow(clippy::cast_precision_loss)]
+            let gx = rect.left() + 9.0 + (level as f32) * 14.0;
+            p.line_segment([pos2(gx, rect.top()), pos2(gx, rect.bottom())], guide_stroke);
         }
         #[allow(clippy::cast_precision_loss)]
         let base_x = rect.left() + 6.0 + (depth as f32) * 14.0;
@@ -551,7 +657,6 @@ pub fn ds_explorer_dir_row(
             p.line_segment([pos2(base_x + 5.0, cy), pos2(base_x + 1.5, cy + 3.2)], chev_stroke);
         }
 
-        // Crisp mini folder outline
         let fx = base_x + 12.0;
         let f_col = if expanded {
             to_color(palette.accent)
@@ -579,21 +684,34 @@ pub fn ds_explorer_dir_row(
     resp
 }
 
-/// Crisp Explorer file row with language micro-badge and full-width hover highlight.
+/// Crisp Explorer file row with indent guides, active-file highlight, and language micro-badge.
 pub fn ds_explorer_file_row(
     ui: &mut egui::Ui,
     depth: usize,
     badge: &str,
     badge_color: Color32,
     name: &str,
+    selected: bool,
     palette: ThemePalette,
 ) -> Response {
     let w = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(4), to_color(palette.bg_elevated));
+        if selected {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(5),
+                to_color(palette.accent).linear_multiply(0.22),
+            );
+        } else if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(5), to_color(palette.bg_elevated));
+        }
+        let guide_stroke = Stroke::new(1.0, to_color(palette.border).linear_multiply(0.7));
+        for level in 0..depth {
+            #[allow(clippy::cast_precision_loss)]
+            let gx = rect.left() + 9.0 + (level as f32) * 14.0;
+            p.line_segment([pos2(gx, rect.top()), pos2(gx, rect.bottom())], guide_stroke);
         }
         #[allow(clippy::cast_precision_loss)]
         let base_x = rect.left() + 18.0 + (depth as f32) * 14.0;
@@ -718,29 +836,40 @@ pub fn ds_editor_tab(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bg = if active {
-            to_color(palette.bg_editor)
-        } else if resp.hovered() {
-            to_color(palette.bg_panel)
-        } else {
-            to_color(palette.bg_app)
-        };
-        p.rect_filled(rect, CornerRadius::ZERO, bg);
-
-        p.line_segment(
-            [pos2(rect.right(), rect.top() + 5.0), pos2(rect.right(), rect.bottom() - 5.0)],
-            Stroke::new(1.0, to_color(palette.border)),
-        );
-
+        let tab_pill = rect.shrink2(vec2(2.0, 3.0));
         if active {
+            p.rect_filled(
+                tab_pill,
+                CornerRadius::same(6),
+                to_color(palette.accent).linear_multiply(0.18),
+            );
+            p.rect_stroke(
+                tab_pill,
+                CornerRadius::same(6),
+                Stroke::new(1.0, to_color(palette.accent).linear_multiply(0.38)),
+                StrokeKind::Inside,
+            );
             p.line_segment(
-                [pos2(rect.left(), rect.top() + 1.0), pos2(rect.right(), rect.top() + 1.0)],
+                [
+                    pos2(tab_pill.left() + 8.0, rect.bottom() - 1.5),
+                    pos2(tab_pill.right() - 8.0, rect.bottom() - 1.5),
+                ],
                 Stroke::new(2.0, to_color(palette.accent)),
             );
         } else if secondary {
+            p.rect_filled(tab_pill, CornerRadius::same(6), to_color(palette.bg_elevated));
             p.line_segment(
-                [pos2(rect.left(), rect.top() + 1.0), pos2(rect.right(), rect.top() + 1.0)],
+                [
+                    pos2(tab_pill.left() + 8.0, rect.bottom() - 1.5),
+                    pos2(tab_pill.right() - 8.0, rect.bottom() - 1.5),
+                ],
                 Stroke::new(2.0, to_color(palette.accent_secondary)),
+            );
+        } else if resp.hovered() {
+            p.rect_filled(
+                tab_pill,
+                CornerRadius::same(6),
+                to_color(palette.bg_elevated).linear_multiply(0.7),
             );
         }
 

@@ -73,43 +73,43 @@ impl ThemeKind {
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // JetBrains Islands Dark × Zed One Dark × Cursor
+            // JetBrains Islands Dark × VS Code Dark Modern × Zed One Dark
             Self::Dark => ThemePalette {
-                bg_app: Rgb(25, 26, 28),
-                bg_panel: Rgb(33, 35, 38),
+                bg_app: Rgb(35, 37, 42),
+                bg_panel: Rgb(25, 26, 29),
                 bg_editor: Rgb(21, 22, 25),
-                bg_elevated: Rgb(38, 40, 44),
-                border: Rgb(51, 53, 59),
-                text_primary: Rgb(221, 223, 228),
-                text_muted: Rgb(159, 162, 168),
+                bg_elevated: Rgb(38, 40, 46),
+                border: Rgb(51, 54, 61),
+                text_primary: Rgb(223, 226, 232),
+                text_muted: Rgb(148, 152, 162),
                 accent: Rgb(83, 138, 249),
                 accent_secondary: Rgb(228, 173, 95),
                 success: Rgb(78, 157, 108),
                 warning: Rgb(228, 173, 95),
                 danger: Rgb(228, 101, 110),
             },
-            // Inspired by Tokyo Night / Deep Obsidian
+            // Tokyo Night Islands
             Self::Midnight => ThemePalette {
-                bg_app: Rgb(15, 17, 24),
-                bg_panel: Rgb(20, 23, 33),
-                bg_editor: Rgb(13, 15, 21),
-                bg_elevated: Rgb(31, 36, 51),
-                border: Rgb(37, 43, 61),
+                bg_app: Rgb(24, 27, 38),
+                bg_panel: Rgb(17, 19, 27),
+                bg_editor: Rgb(14, 16, 23),
+                bg_elevated: Rgb(31, 35, 50),
+                border: Rgb(42, 48, 68),
                 text_primary: Rgb(224, 230, 244),
-                text_muted: Rgb(126, 138, 166),
+                text_muted: Rgb(128, 140, 168),
                 accent: Rgb(122, 162, 247),
                 accent_secondary: Rgb(115, 218, 202),
                 success: Rgb(115, 218, 202),
                 warning: Rgb(224, 175, 104),
                 danger: Rgb(247, 118, 142),
             },
-            // Inspired by Zed One Light × IntelliJ Light
+            // JetBrains Islands Light × VS Code Light Modern
             Self::Light => ThemePalette {
-                bg_app: Rgb(236, 238, 243),
-                bg_panel: Rgb(245, 246, 249),
+                bg_app: Rgb(230, 232, 238),
+                bg_panel: Rgb(247, 248, 250),
                 bg_editor: Rgb(255, 255, 255),
-                bg_elevated: Rgb(228, 231, 238),
-                border: Rgb(214, 218, 227),
+                bg_elevated: Rgb(236, 238, 243),
+                border: Rgb(212, 216, 226),
                 text_primary: Rgb(24, 28, 36),
                 text_muted: Rgb(100, 110, 128),
                 accent: Rgb(37, 99, 235),

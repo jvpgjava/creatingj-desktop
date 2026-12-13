@@ -622,7 +622,7 @@ fn render_ai_login_card(
     cfg: &PlatformSettings,
     palette: ThemePalette,
 ) {
-    ui.add_space(8.0);
+    ui.add_space(6.0);
     Frame::new()
         .fill(to_color(palette.bg_elevated))
         .stroke(Stroke::new(1.0, to_color(palette.border)))
@@ -631,68 +631,66 @@ fn render_ai_login_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Conectar ao CreatingJ")
+                RichText::new("Conta CreatingJ")
                     .strong()
                     .color(to_color(palette.text_primary)),
             );
-            ui.add_space(2.0);
+            ui.add_space(3.0);
             ui.label(
-                RichText::new("Entre para usar Chat IA, Inline Edit (Ctrl+K), Agente e Memórias.")
+                RichText::new("Conecte sua conta para usar Chat IA, Inline Edit (Ctrl+K), Agente e Memórias.")
                     .small()
                     .color(to_color(palette.text_muted)),
             );
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            ui.label(
-                RichText::new("Email")
-                    .small()
-                    .color(to_color(palette.text_muted)),
-            );
+            let web_label = if state.busy_auth {
+                "Conectando..."
+            } else {
+                "Entrar pelo navegador"
+            };
+            if ds_primary_button(ui, web_label, !state.busy_auth, true, palette).clicked() {
+                state.trigger_login(cfg, ui.ctx().clone());
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ou entrar com email e senha")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+            });
+            ui.add_space(6.0);
+
             ui.add(
                 TextEdit::singleline(&mut state.email_input)
                     .desired_width(f32::INFINITY)
-                    .hint_text("voce@exemplo.com"),
+                    .hint_text("Email"),
             );
-            ui.add_space(6.0);
+            ui.add_space(5.0);
 
-            ui.label(
-                RichText::new("Senha")
-                    .small()
-                    .color(to_color(palette.text_muted)),
-            );
             let pass_resp = ui.add(
                 TextEdit::singleline(&mut state.password_input)
                     .password(true)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Sua senha"),
+                    .hint_text("Senha"),
             );
             let enter_pressed =
                 pass_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let can_submit = !state.busy_auth
                 && !state.email_input.trim().is_empty()
                 && !state.password_input.is_empty();
-            let submit_label = if state.busy_auth {
-                "Conectando..."
-            } else {
-                "Entrar"
-            };
-            let submit_clicked =
-                ds_primary_button(ui, submit_label, can_submit, true, palette).clicked();
-            if submit_clicked || (enter_pressed && can_submit) {
-                state.trigger_password_login(cfg, ui.ctx().clone());
-            }
-
-            ui.add_space(8.0);
             ui.horizontal(|ui| {
+                if ds_secondary_button(ui, "Entrar", can_submit, palette).clicked()
+                    || (enter_pressed && can_submit)
+                {
+                    state.trigger_password_login(cfg, ui.ctx().clone());
+                }
                 if ds_secondary_button(ui, "Restaurar sessão", !state.busy_auth, palette).clicked()
                 {
                     state.trigger_restore(cfg, ui.ctx().clone());
-                }
-                if ds_secondary_button(ui, "Navegador (PKCE)", !state.busy_auth, palette).clicked()
-                {
-                    state.trigger_login(cfg, ui.ctx().clone());
                 }
             });
 
@@ -703,21 +701,8 @@ fn render_ai_login_card(
         });
 
     ui.add_space(10.0);
-    let host = cfg
-        .api_base_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    ui.horizontal(|ui| {
-        ds_status_dot(ui, to_color(palette.text_muted));
-        ui.label(
-            RichText::new(format!("Servidor: {host}"))
-                .small()
-                .monospace()
-                .color(to_color(palette.text_muted)),
-        );
-    });
     ui.label(
-        RichText::new("O editor, Git, terminal e debug continuam 100% funcionais offline.")
+        RichText::new("O editor, Git, terminal e debug funcionam 100% offline.")
             .small()
             .color(to_color(palette.text_muted)),
     );

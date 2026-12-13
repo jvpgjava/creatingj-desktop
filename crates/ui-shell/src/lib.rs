@@ -29,9 +29,10 @@ use creatingj_text_editor::TextEditor;
 use creatingj_workspace::LazyFileTree;
 use debug_view::{BreakpointItem, DebugPanelState, DebugUiAction, render_debug_tab};
 use design_system::{
-    RailIcon, SmallIcon, apply_ide_theme, display_clean_path, ds_action_card, ds_command_pill,
-    ds_debug_pill_button, ds_editor_tab, ds_kbd_chip, ds_panel_tab, ds_project_switcher,
-    ds_rail_button, ds_run_pill_button, ds_small_icon_button, ds_status_dot, install_system_fonts,
+    DockToggleKind, RailIcon, SmallIcon, apply_ide_theme, display_clean_path, ds_action_card,
+    ds_command_pill, ds_debug_pill_button, ds_dock_toggle_button, ds_editor_tab, ds_island_frame,
+    ds_kbd_chip, ds_panel_tab, ds_project_switcher, ds_rail_button, ds_run_pill_button,
+    ds_small_icon_button, ds_status_dot, install_system_fonts,
 };
 use editor_view::{
     BreadcrumbAction, BufferFindState, OpenTab, SaveOutcome, handle_editor_events,
@@ -1216,13 +1217,12 @@ impl StudioShellApp {
         let ctx = ui.ctx().clone();
 
         egui::Panel::top("creatingj_top_bar")
-            .exact_size(38.0)
+            .exact_size(40.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
-                    .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(10, 5)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1304,28 +1304,40 @@ impl StudioShellApp {
                             self.settings.theme = self.settings.theme.toggled();
                         }
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(match self.settings.layout_mode {
-                                        WorkspaceLayoutMode::Editor => "Modo Editor",
-                                        WorkspaceLayoutMode::Agent => "Modo Agente",
-                                    })
-                                    .small()
-                                    .color(to_color(palette.text_primary)),
-                                )
-                                .fill(to_color(palette.bg_panel))
-                                .stroke(Stroke::new(0.5, to_color(palette.border)))
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .on_hover_text("Alternar layout Editor / Agente")
-                            .clicked()
+                        ui.separator();
+
+                        if ds_dock_toggle_button(
+                            ui,
+                            DockToggleKind::RightAi,
+                            self.settings.show_ai_panel,
+                            "Mostrar/ocultar painel de IA (Ctrl+L)",
+                            palette,
+                        )
+                        .clicked()
                         {
-                            let next = match self.settings.layout_mode {
-                                WorkspaceLayoutMode::Editor => WorkspaceLayoutMode::Agent,
-                                WorkspaceLayoutMode::Agent => WorkspaceLayoutMode::Editor,
-                            };
-                            self.apply_layout_mode(next);
+                            self.settings.show_ai_panel = !self.settings.show_ai_panel;
+                        }
+                        if ds_dock_toggle_button(
+                            ui,
+                            DockToggleKind::BottomPanel,
+                            self.settings.show_bottom_panel,
+                            "Mostrar/ocultar Terminal & Debug (Ctrl+J)",
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.settings.show_bottom_panel = !self.settings.show_bottom_panel;
+                        }
+                        if ds_dock_toggle_button(
+                            ui,
+                            DockToggleKind::LeftSidebar,
+                            self.settings.show_sidebar,
+                            "Mostrar/ocultar Explorador (Ctrl+B)",
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.settings.show_sidebar = !self.settings.show_sidebar;
                         }
 
                         ui.separator();
@@ -1370,13 +1382,12 @@ impl StudioShellApp {
     fn render_tool_rail(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
         egui::Panel::left("creatingj_tool_rail")
-            .exact_size(46.0)
+            .exact_size(44.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
-                    .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::symmetric(5, 8)),
+                    .inner_margin(Margin::symmetric(4, 6)),
             )
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -1518,8 +1529,7 @@ impl StudioShellApp {
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
-                    .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::symmetric(10, 2)),
+                    .inner_margin(Margin::symmetric(12, 2)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1668,124 +1678,139 @@ impl StudioShellApp {
         let mut pending_action: Option<SidebarAction> = None;
         let mut jump_line: Option<usize> = None;
 
+        let active_file_path = self
+            .active_tab
+            .and_then(|i| self.tabs.get(i))
+            .and_then(|t| t.editor.file_path())
+            .map(Path::to_path_buf);
+
         egui::Panel::left("creatingj_sidebar")
-            .default_size(258.0)
-            .min_size(198.0)
+            .default_size(262.0)
+            .min_size(204.0)
             .max_size(440.0)
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_panel))
-                    .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::same(8)),
+                    .fill(to_color(palette.bg_app))
+                    .inner_margin(Margin {
+                        left: 2,
+                        right: 3,
+                        top: 3,
+                        bottom: 3,
+                    }),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let header_title = match self.sidebar_tab {
-                        SidebarTab::Explorer => "EXPLORADOR",
-                        SidebarTab::Outline => "OUTLINE",
-                        SidebarTab::Search => "BUSCA GLOBAL",
-                        SidebarTab::Git => "CONTROLE DE VERSÃO",
-                    };
-                    ui.label(
-                        RichText::new(header_title)
-                            .font(FontId::proportional(10.8))
-                            .strong()
-                            .color(to_color(palette.text_muted)),
-                    );
-                    if self.sidebar_tab == SidebarTab::Explorer && self.workspace_tree.is_some() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if let Some(ws) = self.workspace_tree.as_mut()
-                                && ds_small_icon_button(
+                ds_island_frame(palette, false, 10).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.horizontal(|ui| {
+                        let header_title = match self.sidebar_tab {
+                            SidebarTab::Explorer => "EXPLORADOR",
+                            SidebarTab::Outline => "OUTLINE",
+                            SidebarTab::Search => "BUSCA GLOBAL",
+                            SidebarTab::Git => "CONTROLE DE VERSÃO",
+                        };
+                        ui.label(
+                            RichText::new(header_title)
+                                .font(FontId::proportional(10.8))
+                                .strong()
+                                .color(to_color(palette.text_muted)),
+                        );
+                        if self.sidebar_tab == SidebarTab::Explorer && self.workspace_tree.is_some()
+                        {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if let Some(ws) = self.workspace_tree.as_mut()
+                                    && ds_small_icon_button(
+                                        ui,
+                                        SmallIcon::Refresh,
+                                        "Atualizar árvore de arquivos",
+                                        palette,
+                                    )
+                                    .clicked()
+                                    && let Err(err) = ws.refresh()
+                                {
+                                    pending_action = Some(SidebarAction::Notice(format!(
+                                        "Erro ao atualizar árvore: {err}"
+                                    )));
+                                }
+                                if ds_small_icon_button(
                                     ui,
-                                    SmallIcon::Refresh,
-                                    "Atualizar árvore de arquivos",
+                                    SmallIcon::NewFolder,
+                                    "Nova pasta no workspace",
                                     palette,
                                 )
                                 .clicked()
-                                && let Err(err) = ws.refresh()
-                            {
-                                pending_action = Some(SidebarAction::Notice(format!(
-                                    "Erro ao atualizar árvore: {err}"
-                                )));
-                            }
-                            if ds_small_icon_button(
-                                ui,
-                                SmallIcon::NewFolder,
-                                "Nova pasta no workspace",
-                                palette,
-                            )
-                            .clicked()
-                            {
-                                self.explorer_crud.prompt = Some(ExplorerPrompt::NewFolder);
-                                self.explorer_crud.input.clear();
-                            }
-                            if ds_small_icon_button(
-                                ui,
-                                SmallIcon::NewFile,
-                                "Novo arquivo no workspace",
-                                palette,
-                            )
-                            .clicked()
-                            {
-                                self.explorer_crud.prompt = Some(ExplorerPrompt::NewFile);
-                                self.explorer_crud.input.clear();
-                            }
-                        });
-                    }
-                });
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
+                                {
+                                    self.explorer_crud.prompt = Some(ExplorerPrompt::NewFolder);
+                                    self.explorer_crud.input.clear();
+                                }
+                                if ds_small_icon_button(
+                                    ui,
+                                    SmallIcon::NewFile,
+                                    "Novo arquivo no workspace",
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    self.explorer_crud.prompt = Some(ExplorerPrompt::NewFile);
+                                    self.explorer_crud.input.clear();
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
 
-                match self.sidebar_tab {
-                    SidebarTab::Explorer => {
-                        pending_action = render_explorer_tab(
-                            ui,
-                            &mut self.file_filter,
-                            &mut self.explorer_crud,
-                            &mut self.workspace_tree,
-                            &self.settings.recent_workspaces,
-                            palette,
-                        );
-                    }
-                    SidebarTab::Outline => {
-                        jump_line = self.render_outline_sidebar(ui, palette);
-                    }
-                    SidebarTab::Search => {
-                        pending_action = render_search_tab(
-                            ui,
-                            &mut self.search,
-                            self.workspace_tree.as_ref(),
-                            palette,
-                        );
-                    }
-                    SidebarTab::Git => {
-                        let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
-                        if let Some(git_action) = render_git_tab(
-                            ui,
-                            &mut self.git_state,
-                            root,
-                            self.ai_state.session.as_ref(),
-                            &self.settings.platform,
-                            palette,
-                        ) {
-                            match git_action {
-                                GitUiAction::ShowDiff(diff) => {
-                                    self.output_text = diff;
-                                    self.settings.show_bottom_panel = true;
-                                    self.bottom_tab = BottomTab::Output;
-                                }
-                                GitUiAction::ShowSideBySideDiff { title, rows } => {
-                                    self.sbs_diff = Some(SideBySideDiffState { title, rows });
-                                }
-                                GitUiAction::Notice(msg) => {
-                                    pending_action = Some(SidebarAction::Notice(msg));
+                    match self.sidebar_tab {
+                        SidebarTab::Explorer => {
+                            pending_action = render_explorer_tab(
+                                ui,
+                                &mut self.file_filter,
+                                &mut self.explorer_crud,
+                                &mut self.workspace_tree,
+                                active_file_path.as_deref(),
+                                &self.settings.recent_workspaces,
+                                palette,
+                            );
+                        }
+                        SidebarTab::Outline => {
+                            jump_line = self.render_outline_sidebar(ui, palette);
+                        }
+                        SidebarTab::Search => {
+                            pending_action = render_search_tab(
+                                ui,
+                                &mut self.search,
+                                self.workspace_tree.as_ref(),
+                                palette,
+                            );
+                        }
+                        SidebarTab::Git => {
+                            let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                            if let Some(git_action) = render_git_tab(
+                                ui,
+                                &mut self.git_state,
+                                root,
+                                self.ai_state.session.as_ref(),
+                                &self.settings.platform,
+                                palette,
+                            ) {
+                                match git_action {
+                                    GitUiAction::ShowDiff(diff) => {
+                                        self.output_text = diff;
+                                        self.settings.show_bottom_panel = true;
+                                        self.bottom_tab = BottomTab::Output;
+                                    }
+                                    GitUiAction::ShowSideBySideDiff { title, rows } => {
+                                        self.sbs_diff = Some(SideBySideDiffState { title, rows });
+                                    }
+                                    GitUiAction::Notice(msg) => {
+                                        pending_action = Some(SidebarAction::Notice(msg));
+                                    }
                                 }
                             }
                         }
                     }
-                }
+                });
             });
 
         if let Some(line) = jump_line {
@@ -1873,64 +1898,71 @@ impl StudioShellApp {
 
         egui::Panel::right("creatingj_ai_panel")
             .default_size(336.0)
-            .min_size(250.0)
+            .min_size(255.0)
             .max_size(560.0)
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_panel))
-                    .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::same(10)),
+                    .fill(to_color(palette.bg_app))
+                    .inner_margin(Margin {
+                        left: 3,
+                        right: 6,
+                        top: 3,
+                        bottom: 3,
+                    }),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (tab, label) in [
-                        (RightPanelTab::Chat, "Chat IA"),
-                        (RightPanelTab::Agent, "Agente"),
-                        (RightPanelTab::Memories, "Memórias"),
-                        (RightPanelTab::RemoteTasks, "Tarefas"),
-                    ] {
-                        if ds_panel_tab(ui, self.right_tab == tab, label, palette).clicked() {
-                            self.right_tab = tab;
+                ds_island_frame(palette, false, 10).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (tab, label) in [
+                            (RightPanelTab::Chat, "Chat IA"),
+                            (RightPanelTab::Agent, "Agente"),
+                            (RightPanelTab::Memories, "Memórias"),
+                            (RightPanelTab::RemoteTasks, "Tarefas"),
+                        ] {
+                            if ds_panel_tab(ui, self.right_tab == tab, label, palette).clicked() {
+                                self.right_tab = tab;
+                            }
                         }
-                    }
-                });
-                ui.separator();
+                    });
+                    ui.separator();
 
-                match self.right_tab {
-                    RightPanelTab::Chat => render_ai_sidebar(
-                        ui,
-                        &mut self.ai_state,
-                        &self.settings.platform,
-                        active_tab,
-                        palette,
-                    ),
-                    RightPanelTab::Agent => {
-                        agent_action = render_agent_tab(
+                    match self.right_tab {
+                        RightPanelTab::Chat => render_ai_sidebar(
+                            ui,
+                            &mut self.ai_state,
+                            &self.settings.platform,
+                            active_tab,
+                            palette,
+                        ),
+                        RightPanelTab::Agent => {
+                            agent_action = render_agent_tab(
+                                ui,
+                                &mut self.agent_state,
+                                self.ai_state.session.as_ref(),
+                                &self.settings.platform,
+                                workspace_root,
+                                &self.tabs,
+                                palette,
+                            );
+                        }
+                        RightPanelTab::Memories => render_memories_tab(
+                            ui,
+                            &mut self.memories_state,
+                            self.ai_state.session.as_ref(),
+                            &self.settings.platform,
+                            palette,
+                        ),
+                        RightPanelTab::RemoteTasks => render_remote_tasks_tab(
                             ui,
                             &mut self.agent_state,
                             self.ai_state.session.as_ref(),
                             &self.settings.platform,
-                            workspace_root,
-                            &self.tabs,
                             palette,
-                        );
+                        ),
                     }
-                    RightPanelTab::Memories => render_memories_tab(
-                        ui,
-                        &mut self.memories_state,
-                        self.ai_state.session.as_ref(),
-                        &self.settings.platform,
-                        palette,
-                    ),
-                    RightPanelTab::RemoteTasks => render_remote_tasks_tab(
-                        ui,
-                        &mut self.agent_state,
-                        self.ai_state.session.as_ref(),
-                        &self.settings.platform,
-                        palette,
-                    ),
-                }
+                });
             });
 
         if let Some(AgentUiAction::RunApprovedCommand(cmd)) = agent_action
@@ -1957,74 +1989,81 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         egui::Panel::bottom("creatingj_bottom_panel")
-            .default_size(175.0)
-            .min_size(100.0)
+            .default_size(180.0)
+            .min_size(108.0)
             .resizable(true)
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_panel))
-                    .stroke(Stroke::new(1.0, to_color(palette.border)))
-                    .inner_margin(Margin::same(8)),
+                    .fill(to_color(palette.bg_app))
+                    .inner_margin(Margin {
+                        left: 3,
+                        right: 3,
+                        top: 3,
+                        bottom: 3,
+                    }),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (tab, label) in [
-                        (BottomTab::Terminal, "Terminal"),
-                        (BottomTab::Debug, "Debug"),
-                        (BottomTab::Problems, "Problemas"),
-                        (BottomTab::Output, "Diff / Saída"),
-                    ] {
-                        if ds_panel_tab(ui, self.bottom_tab == tab, label, palette).clicked() {
-                            self.bottom_tab = tab;
-                        }
-                    }
-                });
-                ui.separator();
-                match self.bottom_tab {
-                    BottomTab::Terminal => {
-                        let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
-                        if let Some(msg) = render_terminal_tab(
-                            ui,
-                            &self.terminal,
-                            &mut self.terminal_input,
-                            root,
-                            palette,
-                        ) {
-                            self.status_notice = Some(msg);
-                        }
-                    }
-                    BottomTab::Debug => {
-                        let bps = self.collect_breakpoints();
-                        let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
-                        if let Some(dbg_act) =
-                            render_debug_tab(ui, &mut self.debug_state, &bps, root, palette)
-                        {
-                            match dbg_act {
-                                DebugUiAction::JumpToBreakpoint { path, line } => {
-                                    self.open_file_at(path, Some(line), Some(0));
-                                }
-                                DebugUiAction::RemoveBreakpoint { path, line } => {
-                                    for tab in &mut self.tabs {
-                                        if tab.editor.file_path() == Some(path.as_path())
-                                            || tab.editor.title() == path.display().to_string()
-                                        {
-                                            tab.breakpoints.remove(&line);
-                                        }
-                                    }
-                                }
-                                DebugUiAction::ClearAllBreakpoints => {
-                                    for tab in &mut self.tabs {
-                                        tab.breakpoints.clear();
-                                    }
-                                }
-                                DebugUiAction::Notice(msg) => self.status_notice = Some(msg),
+                ds_island_frame(palette, false, 9).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (tab, label) in [
+                            (BottomTab::Terminal, "Terminal"),
+                            (BottomTab::Debug, "Debug"),
+                            (BottomTab::Problems, "Problemas"),
+                            (BottomTab::Output, "Diff / Saída"),
+                        ] {
+                            if ds_panel_tab(ui, self.bottom_tab == tab, label, palette).clicked() {
+                                self.bottom_tab = tab;
                             }
                         }
+                    });
+                    ui.separator();
+                    match self.bottom_tab {
+                        BottomTab::Terminal => {
+                            let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                            if let Some(msg) = render_terminal_tab(
+                                ui,
+                                &self.terminal,
+                                &mut self.terminal_input,
+                                root,
+                                palette,
+                            ) {
+                                self.status_notice = Some(msg);
+                            }
+                        }
+                        BottomTab::Debug => {
+                            let bps = self.collect_breakpoints();
+                            let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                            if let Some(dbg_act) =
+                                render_debug_tab(ui, &mut self.debug_state, &bps, root, palette)
+                            {
+                                match dbg_act {
+                                    DebugUiAction::JumpToBreakpoint { path, line } => {
+                                        self.open_file_at(path, Some(line), Some(0));
+                                    }
+                                    DebugUiAction::RemoveBreakpoint { path, line } => {
+                                        for tab in &mut self.tabs {
+                                            if tab.editor.file_path() == Some(path.as_path())
+                                                || tab.editor.title() == path.display().to_string()
+                                            {
+                                                tab.breakpoints.remove(&line);
+                                            }
+                                        }
+                                    }
+                                    DebugUiAction::ClearAllBreakpoints => {
+                                        for tab in &mut self.tabs {
+                                            tab.breakpoints.clear();
+                                        }
+                                    }
+                                    DebugUiAction::Notice(msg) => self.status_notice = Some(msg),
+                                }
+                            }
+                        }
+                        BottomTab::Problems => self.render_problems_tab(ui, palette),
+                        BottomTab::Output => render_colored_diff(ui, &self.output_text, palette),
                     }
-                    BottomTab::Problems => self.render_problems_tab(ui, palette),
-                    BottomTab::Output => render_colored_diff(ui, &self.output_text, palette),
-                }
+                });
             });
     }
 
@@ -2133,105 +2172,113 @@ impl StudioShellApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_editor))
-                    .inner_margin(Margin::same(0)),
+                    .fill(to_color(palette.bg_app))
+                    .inner_margin(Margin {
+                        left: 3,
+                        right: 3,
+                        top: 3,
+                        bottom: 3,
+                    }),
             )
             .show(ui, |ui| {
-                if let Some(diff) = &self.sbs_diff {
-                    if render_side_by_side_diff(ui, diff, palette) {
-                        self.sbs_diff = None;
+                ds_island_frame(palette, true, 0).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    if let Some(diff) = &self.sbs_diff {
+                        if render_side_by_side_diff(ui, diff, palette) {
+                            self.sbs_diff = None;
+                        }
+                        return;
                     }
-                    return;
-                }
-                if self.tabs.is_empty() {
-                    self.render_welcome_screen(ui);
-                    return;
-                }
-                self.render_editor_tabs(ui);
-                let Some(primary_idx) = self.active_tab else {
-                    return;
-                };
-                let md_preview = self
-                    .tabs
-                    .get(primary_idx)
-                    .is_some_and(|t| t.language == LanguageId::Markdown && t.markdown_preview);
+                    if self.tabs.is_empty() {
+                        self.render_welcome_screen(ui);
+                        return;
+                    }
+                    self.render_editor_tabs(ui);
+                    let Some(primary_idx) = self.active_tab else {
+                        return;
+                    };
+                    let md_preview = self
+                        .tabs
+                        .get(primary_idx)
+                        .is_some_and(|t| t.language == LanguageId::Markdown && t.markdown_preview);
 
-                if md_preview {
-                    let half = (ui.available_width() * 0.5 - 3.0).max(200.0);
-                    let full_h = ui.available_height();
-                    let md_text = self.tabs[primary_idx].editor.buffer().to_lf_string();
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
-                            ui.vertical(|ui| {
-                                let (act, save_as) = self.render_single_pane(
-                                    ui,
-                                    0,
-                                    primary_idx,
-                                    true,
-                                    workspace_root.as_deref(),
-                                    lsp_active.as_deref(),
-                                );
-                                if let Some(a) = act {
-                                    crumb_action = Some(a);
-                                }
-                                request_save_as |= save_as;
+                    if md_preview {
+                        let half = (ui.available_width() * 0.5 - 3.0).max(200.0);
+                        let full_h = ui.available_height();
+                        let md_text = self.tabs[primary_idx].editor.buffer().to_lf_string();
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                                ui.vertical(|ui| {
+                                    let (act, save_as) = self.render_single_pane(
+                                        ui,
+                                        0,
+                                        primary_idx,
+                                        true,
+                                        workspace_root.as_deref(),
+                                        lsp_active.as_deref(),
+                                    );
+                                    if let Some(a) = act {
+                                        crumb_action = Some(a);
+                                    }
+                                    request_save_as |= save_as;
+                                });
+                            });
+                            ui.separator();
+                            ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                                render_markdown_preview(ui, &md_text, palette);
                             });
                         });
-                        ui.separator();
-                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
-                            render_markdown_preview(ui, &md_text, palette);
-                        });
-                    });
-                } else if self.split_enabled
-                    && let Some(sec_idx) = self.secondary_tab
-                    && sec_idx != primary_idx
-                    && sec_idx < self.tabs.len()
-                {
-                    let half = (ui.available_width() * 0.5 - 3.0).max(200.0);
-                    let full_h = ui.available_height();
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
-                            ui.vertical(|ui| {
-                                let (act, save_as) = self.render_single_pane(
-                                    ui,
-                                    0,
-                                    primary_idx,
-                                    true,
-                                    workspace_root.as_deref(),
-                                    lsp_active.as_deref(),
-                                );
-                                if let Some(a) = act {
-                                    crumb_action = Some(a);
-                                }
-                                request_save_as |= save_as;
+                    } else if self.split_enabled
+                        && let Some(sec_idx) = self.secondary_tab
+                        && sec_idx != primary_idx
+                        && sec_idx < self.tabs.len()
+                    {
+                        let half = (ui.available_width() * 0.5 - 3.0).max(200.0);
+                        let full_h = ui.available_height();
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                                ui.vertical(|ui| {
+                                    let (act, save_as) = self.render_single_pane(
+                                        ui,
+                                        0,
+                                        primary_idx,
+                                        true,
+                                        workspace_root.as_deref(),
+                                        lsp_active.as_deref(),
+                                    );
+                                    if let Some(a) = act {
+                                        crumb_action = Some(a);
+                                    }
+                                    request_save_as |= save_as;
+                                });
+                            });
+                            ui.separator();
+                            ui.allocate_ui(Vec2::new(half, full_h), |ui| {
+                                ui.vertical(|ui| {
+                                    let _ = self.render_single_pane(
+                                        ui,
+                                        1,
+                                        sec_idx,
+                                        false,
+                                        workspace_root.as_deref(),
+                                        lsp_active.as_deref(),
+                                    );
+                                });
                             });
                         });
-                        ui.separator();
-                        ui.allocate_ui(Vec2::new(half, full_h), |ui| {
-                            ui.vertical(|ui| {
-                                let _ = self.render_single_pane(
-                                    ui,
-                                    1,
-                                    sec_idx,
-                                    false,
-                                    workspace_root.as_deref(),
-                                    lsp_active.as_deref(),
-                                );
-                            });
-                        });
-                    });
-                } else {
-                    let (act, save_as) = self.render_single_pane(
-                        ui,
-                        0,
-                        primary_idx,
-                        true,
-                        workspace_root.as_deref(),
-                        lsp_active.as_deref(),
-                    );
-                    crumb_action = act;
-                    request_save_as = save_as;
-                }
+                    } else {
+                        let (act, save_as) = self.render_single_pane(
+                            ui,
+                            0,
+                            primary_idx,
+                            true,
+                            workspace_root.as_deref(),
+                            lsp_active.as_deref(),
+                        );
+                        crumb_action = act;
+                        request_save_as = save_as;
+                    }
+                });
             });
 
         let ctx = ui.ctx().clone();
@@ -2567,9 +2614,14 @@ impl StudioShellApp {
         let mut to_close: Option<usize> = None;
 
         Frame::new()
-            .fill(to_color(palette.bg_app))
-            .stroke(Stroke::new(1.0, to_color(palette.border)))
-            .inner_margin(Margin::same(0))
+            .fill(to_color(palette.bg_panel))
+            .corner_radius(CornerRadius {
+                nw: 10,
+                ne: 10,
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(6, 2))
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("creatingj_tab_bar")

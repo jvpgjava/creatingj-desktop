@@ -10,7 +10,7 @@ use creatingj_syntax::LanguageId;
 use creatingj_workspace::{LazyFileTree, safe_resolve};
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 pub enum SidebarAction {
@@ -92,6 +92,7 @@ pub fn render_explorer_tab(
     file_filter: &mut String,
     crud: &mut ExplorerCrudState,
     tree: &mut Option<LazyFileTree>,
+    active_file_path: Option<&Path>,
     recent_workspaces: &[String],
     palette: ThemePalette,
 ) -> Option<SidebarAction> {
@@ -138,12 +139,15 @@ pub fn render_explorer_tab(
                             );
                         } else {
                             let lang = LanguageId::from_path(Some(&entry.full_path));
+                            let is_active_file =
+                                active_file_path == Some(entry.full_path.as_path());
                             let resp = ds_explorer_file_row(
                                 ui,
                                 entry.depth,
                                 lang.short_badge(),
                                 to_color(lang.badge_color()),
                                 &entry.name,
+                                is_active_file,
                                 palette,
                             );
                             if resp.clicked() {
