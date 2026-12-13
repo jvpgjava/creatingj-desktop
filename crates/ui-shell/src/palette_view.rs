@@ -88,6 +88,8 @@ pub enum PaletteAction {
     FocusE2eRunner,
     ScanCodeRoutesToApiClient,
     FocusLogAnalyzer,
+    FocusArchMap,
+    FocusUpdater,
     TriggerAiCodeReview,
 }
 
@@ -219,6 +221,18 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Logs & Stacktraces: Analisar Erros com Clique-para-o-Código e IA",
         shortcut: "",
         action: || PaletteAction::FocusLogAnalyzer,
+    },
+    PaletteCommand {
+        id: "arch:visual-map",
+        label: "Arquitetura: Mapa Visual de Dependências e Detecção de Ciclos",
+        shortcut: "",
+        action: || PaletteAction::FocusArchMap,
+    },
+    PaletteCommand {
+        id: "studio:check-updates",
+        label: "CreatingJ Studio: Verificar Atualizações (Auto-Updater)",
+        shortcut: "",
+        action: || PaletteAction::FocusUpdater,
     },
     PaletteCommand {
         id: "ai:code-review-diff",

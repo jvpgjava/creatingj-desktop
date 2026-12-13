@@ -1,14 +1,16 @@
 use crate::design_system::{ds_panel_tab, ds_primary_button, ds_secondary_button};
 use crate::to_color;
 use creatingj_dev_suite::{
-    BookmarkItem, DbConnection, DbEngine, DbTableInfo, DiscoveredRoute, DockerContainer,
-    DockerImage, E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry, EnvEntryStatus,
-    FreeDiffKind, GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry, LogAnalysisReport,
-    LogSeverity, QueryResult, RenamePreviewHit, TodoItem, analyze_logs_and_stacktraces,
-    apply_symbol_rename, base64_decode, base64_encode, build_ai_code_review_prompt,
-    build_ai_log_fix_prompt, build_ai_sql_prompt, checkout_github_pr, compute_free_diff,
-    decode_jwt, detect_github_repo, discover_code_routes, docker_compose_action,
-    docker_container_action, docker_container_logs, execute_query, explain_cron, export_result_csv,
+    ArchitectureMap, BookmarkItem, DbConnection, DbEngine, DbTableInfo, DiscoveredRoute,
+    DockerContainer, DockerImage, E2eFlowReport, E2eFlowStep, E2eStepKind, EnvDiffEntry,
+    EnvEntryStatus, FreeDiffKind, GitHubIssue, GitHubPr, GitHubRepoSlug, LocalPortEntry,
+    LogAnalysisReport, LogSeverity, QueryResult, RenamePreviewHit, TodoItem, UpdateCheckResult,
+    DEFAULT_UPDATE_MANIFEST_URL, STUDIO_CURRENT_VERSION, analyze_logs_and_stacktraces,
+    analyze_workspace_architecture, apply_symbol_rename, base64_decode, base64_encode,
+    build_ai_code_review_prompt, build_ai_log_fix_prompt, build_ai_sql_prompt, check_for_updates,
+    checkout_github_pr, compute_free_diff, decode_jwt, detect_github_repo, discover_code_routes,
+    docker_compose_action, docker_container_action, docker_container_logs,
+    download_and_launch_update, execute_query, explain_cron, export_result_csv,
     export_result_json, fetch_github_issues, fetch_github_prs, format_unix_iso, has_docker_compose,
     is_sensitive_env_key, kill_process_by_pid, list_docker_containers, list_docker_images,
     list_local_ports, list_tables, load_workspace_env_diff, new_uuid_v4, preview_symbol_rename,
@@ -17,7 +19,10 @@ use creatingj_dev_suite::{
 };
 use creatingj_http_client::HttpMethod;
 use creatingj_settings::ThemePalette;
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, Vec2, pos2, vec2,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,10 +34,12 @@ pub enum DevSuiteSection {
     #[default]
     Database,
     DockerPorts,
+    ArchMap,
     LogAnalyzer,
     DevTools,
     EnvQuality,
     ProE2e,
+    Updater,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +88,8 @@ enum DevSuiteWorkerMsg {
     },
     GitHubCheckout(Result<String, String>),
     E2eDone(E2eFlowReport),
+    UpdateCheck(Result<UpdateCheckResult, String>),
+    UpdateDownload(Result<PathBuf, String>),
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -147,6 +156,17 @@ pub struct DevSuiteState {
     pub log_input: String,
     pub log_only_workspace_frames: bool,
     pub log_report: Option<LogAnalysisReport>,
+    // 7. Visual Architecture & Dependency Map
+    pub arch_map: Option<ArchitectureMap>,
+    pub arch_filter: String,
+    pub arch_only_cycles: bool,
+    pub arch_zoom: f32,
+    pub arch_pan: Vec2,
+    pub arch_hovered_node: Option<usize>,
+    // 8. Native Auto-Updater
+    pub update_url: String,
+    pub update_result: Option<UpdateCheckResult>,
+    pub update_error: Option<String>,
 }
 
 impl Default for DevSuiteState {
@@ -203,6 +223,15 @@ impl Default for DevSuiteState {
             log_input: String::new(),
             log_only_workspace_frames: false,
             log_report: None,
+            arch_map: None,
+            arch_filter: String::new(),
+            arch_only_cycles: false,
+            arch_zoom: 1.0,
+            arch_pan: Vec2::ZERO,
+            arch_hovered_node: None,
+            update_url: DEFAULT_UPDATE_MANIFEST_URL.to_owned(),
+            update_result: None,
+            update_error: None,
         }
     }
 }
@@ -337,6 +366,35 @@ impl DevSuiteState {
                             "Fluxo E2E concluído: {ok}/{total} passos OK ({ms} ms)."
                         )))
                     }
+                    DevSuiteWorkerMsg::UpdateCheck(res) => match res {
+                        Ok(info) => {
+                            let msg = if info.update_available {
+                                format!(
+                                    "Nova versão disponível: v{} (atual v{})!",
+                                    info.latest_version, info.current_version
+                                )
+                            } else {
+                                format!("CreatingJ Studio já está atualizado (v{}).", info.current_version)
+                            };
+                            self.update_result = Some(info);
+                            self.update_error = None;
+                            Some(DevSuiteAction::Notice(msg))
+                        }
+                        Err(e) => {
+                            self.update_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Atualizador: {e}")))
+                        }
+                    },
+                    DevSuiteWorkerMsg::UpdateDownload(res) => match res {
+                        Ok(path) => Some(DevSuiteAction::Notice(format!(
+                            "Instalador iniciado a partir de {}",
+                            path.display()
+                        ))),
+                        Err(e) => {
+                            self.update_error = Some(e.clone());
+                            Some(DevSuiteAction::Notice(format!("Erro ao atualizar: {e}")))
+                        }
+                    },
                 }
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -557,6 +615,11 @@ pub fn render_dev_suite_sidebar(
             "Containers, Compose e matar PID",
         ),
         (
+            DevSuiteSection::ArchMap,
+            "Mapa de Arquitetura",
+            "Grafo interativo de módulos e ciclos",
+        ),
+        (
             DevSuiteSection::LogAnalyzer,
             "Logs & Stacktraces",
             "Agrupa erros + clique-para-o-código + IA",
@@ -574,7 +637,12 @@ pub fn render_dev_suite_sidebar(
         (
             DevSuiteSection::ProE2e,
             "Pro IDE & E2E",
-            "Rename Global, GitHub PRs, Fluxos E2E",
+            "Rotas, Rename Global, GitHub PRs, E2E",
+        ),
+        (
+            DevSuiteSection::Updater,
+            "Atualizações",
+            "Auto-Updater nativo do CreatingJ",
         ),
     ] {
         let active = state.workbench_open && state.section == sec;
@@ -644,12 +712,14 @@ pub fn render_dev_suite_workbench(
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (sec, lbl) in [
-                    (DevSuiteSection::Database, "Banco de Dados"),
-                    (DevSuiteSection::DockerPorts, "Docker & Portas"),
-                    (DevSuiteSection::LogAnalyzer, "Logs & Stacktraces"),
+                    (DevSuiteSection::Database, "Banco"),
+                    (DevSuiteSection::DockerPorts, "Docker/Portas"),
+                    (DevSuiteSection::ArchMap, "Arquitetura"),
+                    (DevSuiteSection::LogAnalyzer, "Logs"),
                     (DevSuiteSection::DevTools, "DevTools"),
-                    (DevSuiteSection::EnvQuality, ".env & Qualidade"),
-                    (DevSuiteSection::ProE2e, "Rotas, Pro & E2E"),
+                    (DevSuiteSection::EnvQuality, ".env/TODOs"),
+                    (DevSuiteSection::ProE2e, "Rotas/Pro/E2E"),
+                    (DevSuiteSection::Updater, "Atualizar"),
                 ] {
                     if ds_panel_tab(ui, state.section == sec, lbl, palette).clicked() {
                         state.section = sec;
@@ -669,6 +739,9 @@ pub fn render_dev_suite_workbench(
         DevSuiteSection::DockerPorts => {
             render_docker_ports_workbench(ui, state, workspace_root, palette);
         }
+        DevSuiteSection::ArchMap => {
+            render_arch_map_workbench(ui, state, workspace_root, palette, &mut action);
+        }
         DevSuiteSection::LogAnalyzer => {
             render_log_analyzer_workbench(ui, state, workspace_root, palette, &mut action);
         }
@@ -678,6 +751,9 @@ pub fn render_dev_suite_workbench(
         }
         DevSuiteSection::ProE2e => {
             render_pro_e2e_workbench(ui, state, workspace_root, palette, &mut action);
+        }
+        DevSuiteSection::Updater => {
+            render_updater_workbench(ui, state, palette);
         }
     }
 
@@ -2018,6 +2094,394 @@ fn render_log_analyzer_workbench(
                         }
                     });
                 ui.add_space(4.0);
+            }
+        });
+}
+
+fn arch_group_color(idx: usize) -> Color32 {
+    const COLORS: [Color32; 8] = [
+        Color32::from_rgb(56, 189, 248),  // sky
+        Color32::from_rgb(52, 211, 153),  // emerald
+        Color32::from_rgb(167, 139, 250), // violet
+        Color32::from_rgb(251, 191, 36),  // amber
+        Color32::from_rgb(244, 114, 182), // pink
+        Color32::from_rgb(96, 165, 250),  // blue
+        Color32::from_rgb(45, 212, 191),  // teal
+        Color32::from_rgb(251, 146, 60),  // orange
+    ];
+    COLORS[idx % COLORS.len()]
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_arch_map_workbench(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    workspace_root: Option<&Path>,
+    palette: ThemePalette,
+    action: &mut Option<DevSuiteAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ds_primary_button(
+            ui,
+            "Mapear Arquitetura do Projeto",
+            workspace_root.is_some(),
+            false,
+            palette,
+        )
+        .clicked()
+            && let Some(root) = workspace_root
+        {
+            let map = analyze_workspace_architecture(root);
+            let msg = format!(
+                "Mapa gerado: {} módulos · {} dependências · {} ciclo(s).",
+                map.nodes.len(),
+                map.edges.len(),
+                map.cycles.len()
+            );
+            state.arch_map = Some(map);
+            state.arch_zoom = 1.0;
+            state.arch_pan = Vec2::ZERO;
+            *action = Some(DevSuiteAction::Notice(msg));
+        }
+        ui.add(
+            TextEdit::singleline(&mut state.arch_filter)
+                .desired_width(155.0)
+                .hint_text("Filtrar módulo/pasta..."),
+        );
+        ui.checkbox(&mut state.arch_only_cycles, "Apenas ciclos");
+        if ui.small_button("−").clicked() {
+            state.arch_zoom = (state.arch_zoom * 0.82).clamp(0.35, 3.0);
+        }
+        if ui.small_button("+").clicked() {
+            state.arch_zoom = (state.arch_zoom * 1.22).clamp(0.35, 3.0);
+        }
+        if ui.small_button("Resetar View").clicked() {
+            state.arch_zoom = 1.0;
+            state.arch_pan = Vec2::ZERO;
+        }
+    });
+
+    let Some(map) = &state.arch_map else {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(
+                "Clique em 'Mapear Arquitetura do Projeto' para desenhar o grafo interativo de imports/módulos (TS/JS, Python, Java/Kotlin, Rust, Go, C#, PHP, C/C++, Ruby, Elixir, Dart) e detectar dependências circulares.",
+            )
+            .small()
+            .color(to_color(palette.text_muted)),
+        );
+        return;
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{} módulos · {} conexões · {} grupos",
+                map.nodes.len(),
+                map.edges.len(),
+                map.groups.len()
+            ))
+            .small()
+            .color(to_color(palette.text_muted)),
+        );
+        let cyc_col = if map.cycles.is_empty() {
+            to_color(palette.success)
+        } else {
+            to_color(palette.danger)
+        };
+        ui.label(
+            RichText::new(if map.cycles.is_empty() {
+                "● 0 dependências circulares"
+            } else {
+                "● Dependências circulares detectadas!"
+            })
+            .small()
+            .strong()
+            .color(cyc_col),
+        );
+    });
+
+    let canvas_h = (ui.available_height() - 135.0).max(260.0);
+    let desired = vec2(ui.available_width(), canvas_h);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+
+    if resp.dragged() {
+        state.arch_pan += resp.drag_delta();
+    }
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let factor = if scroll > 0.0 { 1.08 } else { 0.92 };
+            state.arch_zoom = (state.arch_zoom * factor).clamp(0.35, 3.0);
+        }
+    }
+
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(8), to_color(palette.bg_editor));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, to_color(palette.border)),
+        StrokeKind::Inside,
+    );
+
+    let center = rect.center() + state.arch_pan;
+    let zoom = state.arch_zoom;
+    let filter_low = state.arch_filter.trim().to_ascii_lowercase();
+    let visible: Vec<bool> = map
+        .nodes
+        .iter()
+        .map(|n| {
+            let cyc_ok = !state.arch_only_cycles || n.in_cycle;
+            let text_ok = filter_low.is_empty()
+                || n.rel_path.to_ascii_lowercase().contains(&filter_low)
+                || n.group.to_ascii_lowercase().contains(&filter_low);
+            cyc_ok && text_ok
+        })
+        .collect();
+
+    let to_screen = |x: f32, y: f32| pos2(center.x + x * zoom, center.y + y * zoom);
+    let hovered = state.arch_hovered_node;
+
+    // Draw directional dependency edges
+    for edge in &map.edges {
+        if !visible[edge.from] || !visible[edge.to] {
+            continue;
+        }
+        let a = to_screen(map.nodes[edge.from].x, map.nodes[edge.from].y);
+        let b = to_screen(map.nodes[edge.to].x, map.nodes[edge.to].y);
+        let (col, width) = if edge.is_cycle {
+            (Color32::from_rgba_unmultiplied(244, 63, 94, 210), 1.8)
+        } else if hovered == Some(edge.from) {
+            (to_color(palette.accent), 2.0)
+        } else if hovered == Some(edge.to) {
+            (to_color(palette.success), 2.0)
+        } else {
+            (Color32::from_rgba_unmultiplied(148, 163, 184, 58), 1.0)
+        };
+        p.line_segment([a, b], Stroke::new(width, col));
+        // Small arrowhead near target node
+        let dir = b - a;
+        let dist = dir.length();
+        if dist > 20.0 {
+            let u = dir / dist;
+            let tip = b - u * (13.0 * zoom.clamp(0.7, 1.3));
+            let perp = vec2(-u.y, u.x);
+            let wing1 = tip - u * 6.0 + perp * 3.2;
+            let wing2 = tip - u * 6.0 - perp * 3.2;
+            p.line_segment([tip, wing1], Stroke::new(width, col));
+            p.line_segment([tip, wing2], Stroke::new(width, col));
+        }
+    }
+
+    // Draw interactive module nodes
+    let pointer = resp.hover_pos();
+    let mut new_hover = None;
+    let mut clicked_file: Option<PathBuf> = None;
+
+    for node in &map.nodes {
+        if !visible[node.id] {
+            continue;
+        }
+        let pos = to_screen(node.x, node.y);
+        let r = (7.5 + (node.in_degree.min(10) as f32) * 0.9) * zoom.clamp(0.7, 1.4);
+        let is_hit = pointer.is_some_and(|pt| pt.distance(pos) <= r + 5.0);
+        if is_hit {
+            new_hover = Some(node.id);
+            if resp.clicked() {
+                clicked_file = Some(node.full_path.clone());
+            }
+        }
+        let grp_idx = map
+            .groups
+            .iter()
+            .position(|g| g == &node.group)
+            .unwrap_or(0);
+        let fill = if node.in_cycle {
+            to_color(palette.danger)
+        } else {
+            arch_group_color(grp_idx)
+        };
+        if is_hit {
+            p.circle_filled(pos, r + 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40));
+        }
+        p.circle_filled(pos, r, fill);
+        p.circle_stroke(pos, r, Stroke::new(1.2, to_color(palette.bg_app)));
+        if zoom >= 0.72 || is_hit || node.in_cycle || node.in_degree >= 3 {
+            p.text(
+                pos2(pos.x, pos.y + r + 8.0),
+                Align2::CENTER_CENTER,
+                &node.label,
+                FontId::proportional((10.5 * zoom.clamp(0.8, 1.2)).clamp(9.0, 13.0)),
+                if is_hit {
+                    Color32::WHITE
+                } else {
+                    to_color(palette.text_primary)
+                },
+            );
+        }
+    }
+    state.arch_hovered_node = new_hover;
+
+    if let Some(id) = new_hover
+        && let Some(node) = map.nodes.get(id)
+    {
+        resp.on_hover_text(format!(
+            "{} [{}]\nGrupo: {} · Usado por: {} · Importa: {}{}\n(Clique para abrir o arquivo)",
+            node.rel_path,
+            node.language,
+            node.group,
+            node.in_degree,
+            node.out_degree,
+            if node.in_cycle {
+                "\n⚠ Faz parte de dependência circular!"
+            } else {
+                ""
+            }
+        ));
+    }
+
+    if let Some(path) = clicked_file {
+        *action = Some(DevSuiteAction::OpenFileAtLine(path, 1));
+    }
+
+    ui.add_space(6.0);
+    // Compact bottom summary: Cycles + Top External Libraries
+    ScrollArea::vertical()
+        .id_salt("cj_arch_footer_scroll")
+        .max_height(115.0)
+        .show(ui, |ui| {
+            if !map.cycles.is_empty() {
+                ui.label(
+                    RichText::new(format!("Dependências Circulares ({}):", map.cycles.len()))
+                        .small()
+                        .strong()
+                        .color(to_color(palette.danger)),
+                );
+                for cyc in &map.cycles {
+                    ui.label(
+                        RichText::new(format!("  ↻ {}", cyc.join("  ↔  ")))
+                            .monospace()
+                            .small()
+                            .color(to_color(palette.danger)),
+                    );
+                }
+            }
+            if !map.external_libs.is_empty() {
+                let libs: Vec<String> = map
+                    .external_libs
+                    .iter()
+                    .take(16)
+                    .map(|(k, c)| format!("{k} ({c})"))
+                    .collect();
+                ui.label(
+                    RichText::new(format!("Bibliotecas externas detectadas: {}", libs.join(" · ")))
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+            }
+        });
+}
+
+fn render_updater_workbench(
+    ui: &mut egui::Ui,
+    state: &mut DevSuiteState,
+    palette: ThemePalette,
+) {
+    Frame::new()
+        .fill(to_color(palette.bg_panel))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "CreatingJ Studio — Versão instalada: v{STUDIO_CURRENT_VERSION}"
+                ))
+                .strong()
+                .color(to_color(palette.text_primary)),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Canal de atualização:").small());
+                ui.add(
+                    TextEdit::singleline(&mut state.update_url)
+                        .desired_width((ui.available_width() - 170.0).max(180.0)),
+                );
+                if ds_primary_button(
+                    ui,
+                    if state.busy {
+                        "Verificando..."
+                    } else {
+                        "Verificar Atualizações"
+                    },
+                    !state.busy,
+                    false,
+                    palette,
+                )
+                .clicked()
+                {
+                    let url = state.update_url.clone();
+                    state.spawn_job(ui.ctx().clone(), move || {
+                        DevSuiteWorkerMsg::UpdateCheck(check_for_updates(&url))
+                    });
+                }
+            });
+
+            if let Some(err) = &state.update_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+            }
+
+            if let Some(info) = state.update_result.clone() {
+                ui.add_space(8.0);
+                ui.separator();
+                let status_col = if info.update_available {
+                    to_color(palette.success)
+                } else {
+                    to_color(palette.accent)
+                };
+                ui.label(
+                    RichText::new(if info.update_available {
+                        format!(
+                            "Nova versão disponível: v{} (atual v{})",
+                            info.latest_version, info.current_version
+                        )
+                    } else {
+                        format!("Você já está na versão mais recente (v{}).", info.current_version)
+                    })
+                    .strong()
+                    .color(status_col),
+                );
+                if !info.release_notes.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&info.release_notes)
+                            .small()
+                            .color(to_color(palette.text_muted)),
+                    );
+                }
+                if info.update_available && !info.download_url.is_empty() {
+                    ui.add_space(8.0);
+                    if ds_primary_button(
+                        ui,
+                        "Baixar e Atualizar em 1 Clique",
+                        !state.busy,
+                        false,
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        let url = info.download_url;
+                        let sha = info.sha256;
+                        state.spawn_job(ui.ctx().clone(), move || {
+                            DevSuiteWorkerMsg::UpdateDownload(download_and_launch_update(
+                                &url,
+                                sha.as_deref(),
+                            ))
+                        });
+                    }
+                }
             }
         });
 }

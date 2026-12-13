@@ -36,5 +36,21 @@ Copy-Item (Join-Path $ScriptDir "install-creatingj-studio.ps1") (Join-Path $Stag
 Copy-Item (Join-Path $ScriptDir "uninstall-creatingj-studio.ps1") (Join-Path $StageDir "uninstall-creatingj-studio.ps1")
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -Force
 
+# Gera latest.json com SHA-256 oficial para o Auto-Updater e o Portal Web (/downloads/latest.json)
+$CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+$VerMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+$StudioVersion = if ($VerMatch.Success) { $VerMatch.Groups[1].Value } else { "0.1.0" }
+$SetupHash = (Get-FileHash -Path $SetupOut -Algorithm SHA256).Hash.ToLowerInvariant()
+$ManifestObj = [ordered]@{
+    version     = $StudioVersion
+    downloadUrl = "https://creatingj.jgnx.com.br/downloads/CreatingJ-Studio-Setup.exe"
+    portableUrl = "https://creatingj.jgnx.com.br/downloads/CreatingJ-Studio-windows-x64.zip"
+    sha256      = $SetupHash
+    notes       = "CreatingJ Studio v$StudioVersion - IDE nativa em Rust com API Client completo, Banco de Dados, Docker/Portas, Mapa Visual de Arquitetura, Analisador de Logs e Auto-Updater."
+}
+$ManifestPath = Join-Path $DistDir "latest.json"
+$ManifestObj | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding UTF8
+
 Write-Host "Instalador grafico pronto (arquivo unico!): $SetupOut" -ForegroundColor Green
 Write-Host "Pacote portatil pronto: $ZipPath" -ForegroundColor Green
+Write-Host "Manifesto Auto-Updater pronto: $ManifestPath (SHA256: $SetupHash)" -ForegroundColor Green

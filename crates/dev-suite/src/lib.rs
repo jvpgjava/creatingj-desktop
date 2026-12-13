@@ -1,3 +1,4 @@
+pub mod arch_map;
 pub mod code_quality;
 pub mod database;
 pub mod devtools;
@@ -5,6 +6,9 @@ pub mod docker_ports;
 pub mod log_analyzer;
 pub mod pro_ide;
 pub mod route_discovery;
+pub mod updater;
+
+pub use arch_map::{ArchEdge, ArchNode, ArchitectureMap, analyze_workspace_architecture};
 
 pub use code_quality::{
     BookmarkItem, EnvDiffEntry, EnvEntryStatus, TodoItem, build_ai_code_review_prompt,
@@ -35,6 +39,10 @@ pub use pro_ide::{
     preview_symbol_rename, run_e2e_flow,
 };
 pub use route_discovery::{DiscoveredRoute, discover_code_routes};
+pub use updater::{
+    DEFAULT_UPDATE_MANIFEST_URL, STUDIO_CURRENT_VERSION, UpdateCheckResult, check_for_updates,
+    download_and_launch_update, is_newer_version, parse_update_manifest,
+};
 
 #[cfg(test)]
 mod tests {
@@ -256,5 +264,46 @@ mod tests {
         assert!(prompt.contains("throw new NullPointerException"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyzes_architecture_graph_detects_cycles_and_parses_update_manifests() {
+        let dir = std::env::temp_dir().join(format!("cj_arch_{}", new_uuid_v4()));
+        fs::create_dir_all(dir.join("src/auth")).expect("mkdir");
+        fs::create_dir_all(dir.join("src/users")).expect("mkdir");
+        fs::write(
+            dir.join("src/auth/service.ts"),
+            "import { UserRepo } from '../users/repo';\nimport axios from 'axios';\n",
+        )
+        .expect("a");
+        fs::write(
+            dir.join("src/users/repo.ts"),
+            "import { AuthService } from '../auth/service';\n",
+        )
+        .expect("b");
+        fs::write(
+            dir.join("src/main.ts"),
+            "import { AuthService } from './auth/service';\n",
+        )
+        .expect("c");
+
+        let map = analyze_workspace_architecture(&dir);
+        assert_eq!(map.nodes.len(), 3);
+        assert_eq!(map.cycles.len(), 1);
+        assert_eq!(map.cycles[0].len(), 2);
+        assert!(map.edges.iter().any(|e| e.is_cycle));
+        assert!(map.external_libs.iter().any(|(name, _)| name == "axios"));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        let manifest = serde_json::json!({
+            "version": "0.2.0",
+            "downloadUrl": "https://creatingj.jgnx.com.br/downloads/CreatingJ-Studio-Setup.exe",
+            "notes": "Mapa de Arquitetura + Auto-Updater"
+        });
+        let parsed = parse_update_manifest(&manifest, "0.1.0").expect("manifest");
+        assert!(parsed.update_available);
+        assert_eq!(parsed.latest_version, "0.2.0");
     }
 }

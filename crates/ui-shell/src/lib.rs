@@ -1323,6 +1323,20 @@ impl StudioShellApp {
                 self.dev_suite.section = DevSuiteSection::LogAnalyzer;
                 self.dev_suite.workbench_open = true;
             }
+            PaletteAction::FocusArchMap => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::ArchMap;
+                self.dev_suite.workbench_open = true;
+            }
+            PaletteAction::FocusUpdater => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::DevSuite;
+                self.http_state.workbench_open = false;
+                self.dev_suite.section = DevSuiteSection::Updater;
+                self.dev_suite.workbench_open = true;
+            }
             PaletteAction::TriggerAiCodeReview => {
                 self.trigger_ai_code_review(ctx.clone());
             }
