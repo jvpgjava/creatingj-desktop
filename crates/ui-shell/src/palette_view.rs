@@ -151,8 +151,8 @@ const COMMANDS: &[PaletteCommand] = &[
         action: || PaletteAction::ToggleFormatOnSave,
     },
     PaletteCommand {
-        id: "http:open-bruno",
-        label: "API Client (Bruno): Abrir Coleções & Requisições HTTP (.bru)",
+        id: "http:open-api-client",
+        label: "API Client: Abrir Coleções, Ambientes e Requisições HTTP",
         shortcut: "",
         action: || PaletteAction::FocusSidebarHttp,
     },

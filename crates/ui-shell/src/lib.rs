@@ -1596,7 +1596,7 @@ impl StudioShellApp {
                         (SidebarTab::Outline, RailIcon::Outline, "Outline de Símbolos (Ctrl+Shift+O)"),
                         (SidebarTab::Search, RailIcon::Search, "Busca & Substituição Global (Ctrl+Shift+H)"),
                         (SidebarTab::Git, RailIcon::Git, "Git, Commits & Linhagem de Branch"),
-                        (SidebarTab::HttpClient, RailIcon::HttpClient, "API Client · Bruno (.bru)"),
+                        (SidebarTab::HttpClient, RailIcon::HttpClient, "API Client — Requisições HTTP, Coleções e Ambientes"),
                     ] {
                         let active = self.settings.show_sidebar && self.sidebar_tab == tab;
                         if ds_rail_button(ui, icon, active, tip, palette).clicked() {
@@ -1910,7 +1910,7 @@ impl StudioShellApp {
                             SidebarTab::Outline => "OUTLINE",
                             SidebarTab::Search => "BUSCA GLOBAL",
                             SidebarTab::Git => "CONTROLE DE VERSÃO",
-                            SidebarTab::HttpClient => "API CLIENT · BRUNO",
+                            SidebarTab::HttpClient => "API CLIENT",
                         };
                         ui.label(
                             RichText::new(header_title)
