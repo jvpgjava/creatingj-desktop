@@ -1,3 +1,6 @@
+use crate::design_system::{
+    display_clean_path, ds_explorer_dir_row, ds_explorer_file_row, ds_primary_button,
+};
 use crate::to_color;
 use creatingj_search::{
     SearchOptions, SearchReport, quick_find_files, replace_in_workspace, search_workspace,
@@ -12,7 +15,6 @@ use std::sync::mpsc::{self, Receiver};
 
 pub enum SidebarAction {
     PickFolder,
-    PickFile,
     OpenWorkspace(PathBuf),
     OpenFile {
         path: PathBuf,
@@ -95,53 +97,17 @@ pub fn render_explorer_tab(
 ) -> Option<SidebarAction> {
     let mut action = None;
 
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(
-                RichText::new("Abrir Pasta...")
-                    .small()
-                    .strong()
-                    .color(to_color(palette.accent)),
-            )
-            .clicked()
-        {
-            action = Some(SidebarAction::PickFolder);
-        }
-        if ui.small_button("Arquivo...").clicked() {
-            action = Some(SidebarAction::PickFile);
-        }
-        if tree.is_some() {
-            if ui.small_button("+Arq").on_hover_text("Criar novo arquivo no workspace").clicked() {
-                crud.prompt = Some(ExplorerPrompt::NewFile);
-                crud.input.clear();
-            }
-            if ui.small_button("+Dir").on_hover_text("Criar nova pasta no workspace").clicked() {
-                crud.prompt = Some(ExplorerPrompt::NewFolder);
-                crud.input.clear();
-            }
-        }
-        if let Some(ws) = tree.as_mut()
-            && ui.small_button("↻").on_hover_text("Atualizar árvore").clicked()
-            && let Err(err) = ws.refresh()
-        {
-            action = Some(SidebarAction::Notice(format!(
-                "Erro ao atualizar árvore: {err}"
-            )));
-        }
-    });
-
     if let Some(ws) = tree.as_mut() {
         if let Some(crud_action) = render_crud_prompt(ui, crud, ws, palette) {
             action = Some(crud_action);
         }
 
-        ui.add_space(4.0);
         ui.add(
             TextEdit::singleline(file_filter)
                 .desired_width(f32::INFINITY)
-                .hint_text("Filtrar arquivos no workspace..."),
+                .hint_text("Filtrar arquivos..."),
         );
-        ui.separator();
+        ui.add_space(4.0);
 
         let filter = file_filter.trim();
         if filter.is_empty() {
@@ -151,58 +117,49 @@ pub fn render_explorer_tab(
             ScrollArea::vertical()
                 .id_salt("creatingj_lazy_tree")
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     for entry in entries {
-                        let indent = "  ".repeat(entry.depth);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            if entry.is_dir {
-                                let marker = if entry.expanded { "▾" } else { "▸" };
-                                let label = format!("{indent}{marker} {}", entry.name);
-                                let resp = ui.selectable_label(
-                                    false,
-                                    RichText::new(label)
-                                        .small()
-                                        .strong()
-                                        .color(to_color(palette.text_primary)),
-                                );
-                                if resp.clicked() {
-                                    toggle_dir = Some(entry.relative_path.clone());
-                                }
-                                attach_entry_context_menu(
-                                    &resp,
-                                    crud,
-                                    &entry.full_path,
-                                    &entry.name,
-                                );
-                            } else {
-                                let lang = LanguageId::from_path(Some(&entry.full_path));
-                                ui.label(
-                                    RichText::new(format!("{indent} {}", lang.short_badge()))
-                                        .monospace()
-                                        .small()
-                                        .color(to_color(lang.badge_color())),
-                                );
-                                let resp = ui.selectable_label(
-                                    false,
-                                    RichText::new(&entry.name)
-                                        .small()
-                                        .color(to_color(palette.text_primary)),
-                                );
-                                if resp.clicked() {
-                                    action = Some(SidebarAction::OpenFile {
-                                        path: entry.full_path.clone(),
-                                        line: None,
-                                        col: None,
-                                    });
-                                }
-                                attach_entry_context_menu(
-                                    &resp,
-                                    crud,
-                                    &entry.full_path,
-                                    &entry.name,
-                                );
+                        if entry.is_dir {
+                            let resp = ds_explorer_dir_row(
+                                ui,
+                                entry.depth,
+                                &entry.name,
+                                entry.expanded,
+                                palette,
+                            );
+                            if resp.clicked() {
+                                toggle_dir = Some(entry.relative_path.clone());
                             }
-                        });
+                            attach_entry_context_menu(
+                                &resp,
+                                crud,
+                                &entry.full_path,
+                                &entry.name,
+                            );
+                        } else {
+                            let lang = LanguageId::from_path(Some(&entry.full_path));
+                            let resp = ds_explorer_file_row(
+                                ui,
+                                entry.depth,
+                                lang.short_badge(),
+                                to_color(lang.badge_color()),
+                                &entry.name,
+                                palette,
+                            );
+                            if resp.clicked() {
+                                action = Some(SidebarAction::OpenFile {
+                                    path: entry.full_path.clone(),
+                                    line: None,
+                                    col: None,
+                                });
+                            }
+                            attach_entry_context_menu(
+                                &resp,
+                                crud,
+                                &entry.full_path,
+                                &entry.name,
+                            );
+                        }
                     }
                 });
 
@@ -237,28 +194,29 @@ pub fn render_explorer_tab(
                 });
         }
     } else {
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         Frame::new()
             .fill(to_color(palette.bg_elevated).linear_multiply(0.5))
-            .stroke(Stroke::new(0.5, to_color(palette.border)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::same(10))
+            .stroke(Stroke::new(1.0, to_color(palette.border)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Nenhum projeto aberto")
                         .strong()
-                        .small()
                         .color(to_color(palette.text_primary)),
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
-                        "Clique em 'Abrir Pasta...' (Ctrl+O) ou arraste uma pasta para esta janela.",
-                    )
-                    .small()
-                    .color(to_color(palette.text_muted)),
+                    RichText::new("Selecione uma pasta ou arraste um projeto para esta janela.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
                 );
+                ui.add_space(10.0);
+                if ds_primary_button(ui, "Abrir Pasta...", true, true, palette).clicked() {
+                    action = Some(SidebarAction::PickFolder);
+                }
             });
 
         if !recent_workspaces.is_empty() {
@@ -271,20 +229,22 @@ pub fn render_explorer_tab(
             );
             ui.add_space(4.0);
             for recent in recent_workspaces {
-                let pb = PathBuf::from(recent);
+                let clean = display_clean_path(recent);
+                let pb = PathBuf::from(&clean);
                 let folder_name = pb
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or(recent.as_str());
+                    .unwrap_or(clean.as_str())
+                    .to_owned();
                 if ui
                     .selectable_label(
                         false,
                         RichText::new(folder_name)
                             .small()
                             .strong()
-                            .color(to_color(palette.accent_secondary)),
+                            .color(to_color(palette.accent)),
                     )
-                    .on_hover_text(recent)
+                    .on_hover_text(&clean)
                     .clicked()
                 {
                     action = Some(SidebarAction::OpenWorkspace(pb));

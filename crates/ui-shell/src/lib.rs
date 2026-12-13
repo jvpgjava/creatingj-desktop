@@ -29,8 +29,9 @@ use creatingj_text_editor::TextEditor;
 use creatingj_workspace::LazyFileTree;
 use debug_view::{BreakpointItem, DebugPanelState, DebugUiAction, render_debug_tab};
 use design_system::{
-    RailIcon, apply_ide_theme, ds_action_card, ds_command_pill, ds_editor_tab, ds_kbd_chip,
-    ds_panel_tab, ds_rail_button, install_system_fonts,
+    RailIcon, SmallIcon, apply_ide_theme, display_clean_path, ds_action_card, ds_command_pill,
+    ds_debug_pill_button, ds_editor_tab, ds_kbd_chip, ds_panel_tab, ds_project_switcher,
+    ds_rail_button, ds_run_pill_button, ds_small_icon_button, ds_status_dot, install_system_fonts,
 };
 use editor_view::{
     BreadcrumbAction, BufferFindState, OpenTab, SaveOutcome, handle_editor_events,
@@ -51,7 +52,8 @@ use inline_ai_view::{
 use memories_view::{MemoriesPanelState, render_memories_tab};
 use palette_view::{ModalKind, PaletteAction, PaletteState, TabEntry, render_active_modal};
 use sidebar_view::{
-    ExplorerCrudState, SearchState, SidebarAction, render_explorer_tab, render_search_tab,
+    ExplorerCrudState, ExplorerPrompt, SearchState, SidebarAction, render_explorer_tab,
+    render_search_tab,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -1228,15 +1230,7 @@ impl StudioShellApp {
                     if let Some(tex) = &self.mascot_texture {
                         ui.image((tex.id(), Vec2::splat(18.0)));
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{workspace_label} ▾"))
-                                    .strong()
-                                    .color(to_color(palette.text_primary)),
-                            )
-                            .frame(false),
-                        )
+                    if ds_project_switcher(ui, &workspace_label, palette)
                         .on_hover_text("Trocar pasta do projeto (Ctrl+O)")
                         .clicked()
                     {
@@ -1336,33 +1330,13 @@ impl StudioShellApp {
 
                         ui.separator();
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("● Debug")
-                                        .small()
-                                        .color(to_color(palette.danger)),
-                                )
-                                .fill(to_color(palette.bg_panel))
-                                .stroke(Stroke::new(0.5, to_color(palette.border)))
-                                .corner_radius(CornerRadius::same(5)),
-                            )
+                        if ds_debug_pill_button(ui, palette)
                             .on_hover_text("Iniciar modo Debug (F5)")
                             .clicked()
                         {
                             self.start_active_debug(ctx.clone());
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("▶ Run")
-                                        .small()
-                                        .color(to_color(palette.success)),
-                                )
-                                .fill(to_color(palette.bg_panel))
-                                .stroke(Stroke::new(0.5, to_color(palette.border)))
-                                .corner_radius(CornerRadius::same(5)),
-                            )
+                        if ds_run_pill_button(ui, palette)
                             .on_hover_text("Executar projeto no Terminal")
                             .clicked()
                         {
@@ -1395,7 +1369,6 @@ impl StudioShellApp {
     #[allow(clippy::too_many_lines)]
     fn render_tool_rail(&mut self, ui: &mut egui::Ui) {
         let palette = self.settings.theme.palette();
-        let ctx = ui.ctx().clone();
         egui::Panel::left("creatingj_tool_rail")
             .exact_size(46.0)
             .resizable(false)
@@ -1492,18 +1465,6 @@ impl StudioShellApp {
                             .open(ModalKind::TasksRunner, &self.settings);
                     }
 
-                    if ds_rail_button(
-                        ui,
-                        RailIcon::FolderOpen,
-                        false,
-                        "Abrir Pasta do Computador (Ctrl+O)",
-                        palette,
-                    )
-                    .clicked()
-                    {
-                        self.spawn_folder_picker(ctx);
-                    }
-
                     ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                         if ds_rail_button(
                             ui,
@@ -1564,12 +1525,13 @@ impl StudioShellApp {
                 ui.horizontal_centered(|ui| {
                     let (conn_label, conn_color) = if let Some(user) = &self.ai_state.user {
                         (
-                            format!("● CreatingJ: {}", user.display_name),
+                            format!("CreatingJ: {}", user.display_name),
                             to_color(palette.success),
                         )
                     } else {
-                        ("● Offline-ready".to_owned(), to_color(palette.accent))
+                        ("Offline-ready".to_owned(), to_color(palette.accent))
                     };
+                    ds_status_dot(ui, conn_color);
                     ui.label(RichText::new(conn_label).small().color(conn_color));
 
                     if self.lsp_client.is_some() {
@@ -1667,9 +1629,9 @@ impl StudioShellApp {
                             }
                             if dirty {
                                 ui.label(
-                                    RichText::new("● Modificado")
+                                    RichText::new("Modificado")
                                         .small()
-                                        .color(to_color(palette.accent)),
+                                        .color(to_color(palette.accent_secondary)),
                                 );
                             }
                         } else {
@@ -1697,6 +1659,7 @@ impl StudioShellApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         if !self.settings.show_sidebar {
             return;
@@ -1717,19 +1680,63 @@ impl StudioShellApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (tab, label) in [
-                        (SidebarTab::Explorer, "Arquivos"),
-                        (SidebarTab::Outline, "Outline"),
-                        (SidebarTab::Search, "Busca"),
-                        (SidebarTab::Git, "Git"),
-                    ] {
-                        if ds_panel_tab(ui, self.sidebar_tab == tab, label, palette).clicked() {
-                            self.sidebar_tab = tab;
-                        }
+                    let header_title = match self.sidebar_tab {
+                        SidebarTab::Explorer => "EXPLORADOR",
+                        SidebarTab::Outline => "OUTLINE",
+                        SidebarTab::Search => "BUSCA GLOBAL",
+                        SidebarTab::Git => "CONTROLE DE VERSÃO",
+                    };
+                    ui.label(
+                        RichText::new(header_title)
+                            .font(FontId::proportional(10.8))
+                            .strong()
+                            .color(to_color(palette.text_muted)),
+                    );
+                    if self.sidebar_tab == SidebarTab::Explorer && self.workspace_tree.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if let Some(ws) = self.workspace_tree.as_mut()
+                                && ds_small_icon_button(
+                                    ui,
+                                    SmallIcon::Refresh,
+                                    "Atualizar árvore de arquivos",
+                                    palette,
+                                )
+                                .clicked()
+                                && let Err(err) = ws.refresh()
+                            {
+                                pending_action = Some(SidebarAction::Notice(format!(
+                                    "Erro ao atualizar árvore: {err}"
+                                )));
+                            }
+                            if ds_small_icon_button(
+                                ui,
+                                SmallIcon::NewFolder,
+                                "Nova pasta no workspace",
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                self.explorer_crud.prompt = Some(ExplorerPrompt::NewFolder);
+                                self.explorer_crud.input.clear();
+                            }
+                            if ds_small_icon_button(
+                                ui,
+                                SmallIcon::NewFile,
+                                "Novo arquivo no workspace",
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                self.explorer_crud.prompt = Some(ExplorerPrompt::NewFile);
+                                self.explorer_crud.input.clear();
+                            }
+                        });
                     }
                 });
+                ui.add_space(4.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 match self.sidebar_tab {
                     SidebarTab::Explorer => {
@@ -1787,7 +1794,6 @@ impl StudioShellApp {
         if let Some(action) = pending_action {
             match action {
                 SidebarAction::PickFolder => self.spawn_folder_picker(ui.ctx().clone()),
-                SidebarAction::PickFile => self.spawn_file_picker(ui.ctx().clone()),
                 SidebarAction::OpenWorkspace(path) => self.open_workspace(path),
                 SidebarAction::OpenFile { path, line, col } => self.open_file_at(path, line, col),
                 SidebarAction::Notice(msg) => self.status_notice = Some(msg),
@@ -2361,52 +2367,96 @@ impl StudioShellApp {
                     );
                     ui.add_space(24.0);
 
-                    let container_w = 540.0;
+                    let container_w = (ui.available_width() - 32.0).clamp(240.0, 520.0);
                     ui.allocate_ui(Vec2::new(container_w, 0.0), |ui| {
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            let card_w = (container_w - 20.0) / 3.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
+                            if container_w >= 430.0 {
+                                let card_w = (container_w - 20.0) / 3.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if ds_action_card(
+                                        ui,
+                                        RailIcon::FolderOpen,
+                                        "Abrir Pasta",
+                                        "Projeto no PC",
+                                        "Ctrl+O",
+                                        card_w,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.spawn_folder_picker(ctx.clone());
+                                    }
+                                    if ds_action_card(
+                                        ui,
+                                        RailIcon::Explorer,
+                                        "Abrir Arquivo",
+                                        "Arquivo isolado",
+                                        "",
+                                        card_w,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.spawn_file_picker(ctx.clone());
+                                    }
+                                    if ds_action_card(
+                                        ui,
+                                        RailIcon::Ai,
+                                        "Novo Buffer",
+                                        "Código rápido",
+                                        "Ctrl+N",
+                                        card_w,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.open_new_scratch_editor();
+                                    }
+                                });
+                            } else {
                                 if ds_action_card(
                                     ui,
                                     RailIcon::FolderOpen,
                                     "Abrir Pasta",
                                     "Selecionar projeto no PC",
                                     "Ctrl+O",
-                                    card_w,
+                                    container_w,
                                     palette,
                                 )
                                 .clicked()
                                 {
                                     self.spawn_folder_picker(ctx.clone());
                                 }
+                                ui.add_space(6.0);
                                 if ds_action_card(
                                     ui,
                                     RailIcon::Explorer,
                                     "Abrir Arquivo",
                                     "Editar arquivo isolado",
                                     "",
-                                    card_w,
+                                    container_w,
                                     palette,
                                 )
                                 .clicked()
                                 {
                                     self.spawn_file_picker(ctx.clone());
                                 }
+                                ui.add_space(6.0);
                                 if ds_action_card(
                                     ui,
                                     RailIcon::Ai,
                                     "Novo Buffer",
                                     "Criar código com IA",
                                     "Ctrl+N",
-                                    card_w,
+                                    container_w,
                                     palette,
                                 )
                                 .clicked()
                                 {
                                     self.open_new_scratch_editor();
                                 }
-                            });
+                            }
 
                             if !self.settings.recent_workspaces.is_empty() {
                                 ui.add_space(22.0);
@@ -2423,14 +2473,15 @@ impl StudioShellApp {
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        ui.set_min_width(container_w - 22.0);
+                                        ui.set_width((container_w - 22.0).max(200.0));
                                         for recent in self.settings.recent_workspaces.iter().take(6)
                                         {
-                                            let pb = PathBuf::from(recent);
+                                            let clean = display_clean_path(recent);
+                                            let pb = PathBuf::from(&clean);
                                             let name = pb
                                                 .file_name()
                                                 .and_then(|n| n.to_str())
-                                                .unwrap_or(recent.as_str())
+                                                .unwrap_or(clean.as_str())
                                                 .to_owned();
                                             ui.horizontal(|ui| {
                                                 if ui
@@ -2444,6 +2495,7 @@ impl StudioShellApp {
                                                         )
                                                         .frame(false),
                                                     )
+                                                    .on_hover_text(&clean)
                                                     .clicked()
                                                 {
                                                     open_recent = Some(pb);
@@ -2451,13 +2503,16 @@ impl StudioShellApp {
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
-                                                        ui.label(
-                                                            RichText::new(recent)
-                                                                .small()
-                                                                .monospace()
-                                                                .color(to_color(
-                                                                    palette.text_muted,
-                                                                )),
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&clean)
+                                                                    .small()
+                                                                    .monospace()
+                                                                    .color(to_color(
+                                                                        palette.text_muted,
+                                                                    )),
+                                                            )
+                                                            .truncate(),
                                                         );
                                                     },
                                                 );

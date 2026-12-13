@@ -73,20 +73,20 @@ impl ThemeKind {
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // Inspired by IntelliJ New UI (Islands Dark) × Zed One Dark × Cursor
+            // JetBrains Islands Dark × Zed One Dark × Cursor
             Self::Dark => ThemePalette {
-                bg_app: Rgb(22, 24, 29),
-                bg_panel: Rgb(27, 30, 37),
-                bg_editor: Rgb(18, 20, 24),
-                bg_elevated: Rgb(37, 41, 51),
-                border: Rgb(42, 46, 57),
-                text_primary: Rgb(228, 232, 240),
-                text_muted: Rgb(134, 142, 160),
-                accent: Rgb(82, 148, 255),
-                accent_secondary: Rgb(229, 181, 103),
-                success: Rgb(87, 184, 121),
-                warning: Rgb(229, 181, 103),
-                danger: Rgb(224, 108, 117),
+                bg_app: Rgb(25, 26, 28),
+                bg_panel: Rgb(33, 35, 38),
+                bg_editor: Rgb(21, 22, 25),
+                bg_elevated: Rgb(38, 40, 44),
+                border: Rgb(51, 53, 59),
+                text_primary: Rgb(221, 223, 228),
+                text_muted: Rgb(159, 162, 168),
+                accent: Rgb(83, 138, 249),
+                accent_secondary: Rgb(228, 173, 95),
+                success: Rgb(78, 157, 108),
+                warning: Rgb(228, 173, 95),
+                danger: Rgb(228, 101, 110),
             },
             // Inspired by Tokyo Night / Deep Obsidian
             Self::Midnight => ThemePalette {

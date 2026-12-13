@@ -23,6 +23,21 @@ pub enum RailIcon {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmallIcon {
+    Refresh,
+    NewFile,
+    NewFolder,
+}
+
+/// Strips Windows extended-length path prefix (`\\?\`) for clean UI display.
+pub fn display_clean_path(raw: &str) -> String {
+    raw.strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw)
+        .to_owned()
+}
+
 /// Loads crisp native OS UI & monospace fonts once at startup (0% idle CPU).
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -98,7 +113,7 @@ fn load_first_existing_font(paths: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
-/// Applies the `CreatingJ` IDE Design System (Zed One × `IntelliJ` New UI × Cursor).
+/// Applies the `CreatingJ` IDE Design System (`IntelliJ` Islands Dark × Zed One Dark × Cursor).
 #[allow(clippy::too_many_lines)]
 pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
     let p = theme.palette();
@@ -130,8 +145,8 @@ pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
         FontId::new(16.0, FontFamily::Proportional),
     );
 
-    style.spacing.item_spacing = vec2(6.0, 4.0);
-    style.spacing.button_padding = vec2(8.0, 3.5);
+    style.spacing.item_spacing = vec2(6.0, 5.0);
+    style.spacing.button_padding = vec2(9.0, 4.0);
     style.spacing.interact_size.y = 24.0;
     style.spacing.indent = 16.0;
     style.spacing.scroll = egui::style::ScrollStyle::thin();
@@ -152,14 +167,14 @@ pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
     let accent = to_color(p.accent);
 
     let hover_bg = if is_dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        Color32::from_rgb(47, 50, 56)
     } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 14)
+        Color32::from_rgb(218, 222, 232)
     };
     let active_bg = if is_dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        Color32::from_rgb(56, 60, 68)
     } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+        Color32::from_rgb(206, 211, 224)
     };
 
     visuals.panel_fill = bg_panel;
@@ -177,54 +192,54 @@ pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
         offset: [0, 8],
         blur: 24,
         spread: 0,
-        color: Color32::from_black_alpha(if is_dark { 115 } else { 36 }),
+        color: Color32::from_black_alpha(if is_dark { 120 } else { 36 }),
     };
     visuals.popup_shadow = Shadow {
         offset: [0, 4],
         blur: 14,
         spread: 0,
-        color: Color32::from_black_alpha(if is_dark { 90 } else { 28 }),
+        color: Color32::from_black_alpha(if is_dark { 95 } else { 28 }),
     };
 
-    // Noninteractive: zero ugly boxes around text/separators
+    // Noninteractive: hairline separators and clean muted labels
     visuals.widgets.noninteractive.bg_fill = bg_panel;
     visuals.widgets.noninteractive.weak_bg_fill = bg_panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text_muted);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(5);
 
-    // Inactive: Zed-style ghost / subtle surface buttons, no harsh stroke
+    // Inactive: crisp tactile Islands surface for standard buttons & inputs
     visuals.widgets.inactive.bg_fill = bg_elevated;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    visuals.widgets.inactive.weak_bg_fill = bg_elevated;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
-    // Hovered: clean surface lift without loud glowing border
-    visuals.widgets.hovered.bg_fill = bg_elevated;
+    // Hovered: clean surface lift
+    visuals.widgets.hovered.bg_fill = hover_bg;
     visuals.widgets.hovered.weak_bg_fill = hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(0.5, border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, border);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
     visuals.widgets.hovered.expansion = 0.0;
 
     // Active / pressed
-    visuals.widgets.active.bg_fill = bg_elevated;
+    visuals.widgets.active.bg_fill = active_bg;
     visuals.widgets.active.weak_bg_fill = active_bg;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
     visuals.widgets.active.expansion = 0.0;
 
     // Open combo/popup
-    visuals.widgets.open.bg_fill = bg_elevated;
-    visuals.widgets.open.weak_bg_fill = bg_elevated;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, border);
+    visuals.widgets.open.bg_fill = hover_bg;
+    visuals.widgets.open.weak_bg_fill = hover_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, accent);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.open.corner_radius = CornerRadius::same(5);
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
 
     // Clean cobalt selection wash
-    visuals.selection.bg_fill = accent.linear_multiply(if is_dark { 0.24 } else { 0.16 });
+    visuals.selection.bg_fill = accent.linear_multiply(if is_dark { 0.26 } else { 0.16 });
     visuals.selection.stroke = Stroke::new(1.0, accent);
 
     visuals.text_cursor.stroke = Stroke::new(1.5, accent);
@@ -248,6 +263,365 @@ pub fn ds_modal_frame(palette: ThemePalette) -> Frame {
             spread: 0,
             color: Color32::from_black_alpha(120),
         })
+}
+
+/// Solid cobalt-blue primary CTA button (`IntelliJ` Islands / Cursor style).
+pub fn ds_primary_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    full_width: bool,
+    palette: ThemePalette,
+) -> Response {
+    let font = FontId::new(12.2, FontFamily::Proportional);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::WHITE));
+    let w = if full_width {
+        ui.available_width().max(80.0)
+    } else {
+        (galley.size().x + 24.0).max(74.0)
+    };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), sense);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let base = Color32::from_rgb(56, 113, 225);
+        let bg = if !enabled {
+            to_color(palette.bg_elevated)
+        } else if resp.is_pointer_button_down_on() {
+            Color32::from_rgb(47, 94, 185)
+        } else if resp.hovered() {
+            to_color(palette.accent)
+        } else {
+            base
+        };
+        let fg = if enabled {
+            Color32::WHITE
+        } else {
+            to_color(palette.text_muted)
+        };
+        p.rect_filled(rect, CornerRadius::same(6), bg);
+        if !enabled {
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, to_color(palette.border)),
+                StrokeKind::Inside,
+            );
+        }
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(12.2, FontFamily::Proportional),
+            fg,
+        );
+    }
+    resp
+}
+
+/// Subtle secondary button with elevated background and crisp hairline border.
+pub fn ds_secondary_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    palette: ThemePalette,
+) -> Response {
+    let font = FontId::new(11.8, FontFamily::Proportional);
+    let galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), font.clone(), to_color(palette.text_primary))
+    });
+    let w = (galley.size().x + 18.0).max(60.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), sense);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if resp.hovered() && enabled {
+            to_color(palette.border)
+        } else {
+            to_color(palette.bg_elevated)
+        };
+        let fg = if enabled {
+            to_color(palette.text_primary)
+        } else {
+            to_color(palette.text_muted)
+        };
+        p.rect_filled(rect, CornerRadius::same(6), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, to_color(palette.border)),
+            StrokeKind::Inside,
+        );
+        p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    }
+    resp
+}
+
+/// Top-bar project switcher with custom-painted vector chevron (zero missing glyphs).
+pub fn ds_project_switcher(ui: &mut egui::Ui, label: &str, palette: ThemePalette) -> Response {
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), font.clone(), to_color(palette.text_primary))
+    });
+    let w = (galley.size().x + 28.0).clamp(90.0, 230.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(6), to_color(palette.bg_elevated));
+        }
+        p.text(
+            pos2(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            to_color(palette.text_primary),
+        );
+        // Crisp vector down-chevron
+        let cx = rect.right() - 10.0;
+        let cy = rect.center().y + 0.5;
+        let s = Stroke::new(1.3, to_color(palette.text_muted));
+        p.line_segment([pos2(cx - 3.5, cy - 1.8), pos2(cx, cy + 1.8)], s);
+        p.line_segment([pos2(cx, cy + 1.8), pos2(cx + 3.5, cy - 1.8)], s);
+    }
+    resp
+}
+
+/// Top-bar Run button with crisp vector green Play triangle (zero missing glyphs).
+pub fn ds_run_pill_button(ui: &mut egui::Ui, palette: ThemePalette) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if resp.hovered() {
+            to_color(palette.bg_elevated)
+        } else {
+            to_color(palette.bg_panel)
+        };
+        p.rect_filled(rect, CornerRadius::same(6), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, to_color(palette.border)),
+            StrokeKind::Inside,
+        );
+        let green = to_color(palette.success);
+        let tx = rect.left() + 13.0;
+        let ty = rect.center().y;
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(tx - 3.0, ty - 4.2),
+                pos2(tx + 4.2, ty),
+                pos2(tx - 3.0, ty + 4.2),
+            ],
+            green,
+            Stroke::NONE,
+        ));
+        p.text(
+            pos2(rect.left() + 24.0, ty),
+            Align2::LEFT_CENTER,
+            "Run",
+            FontId::new(11.8, FontFamily::Proportional),
+            to_color(palette.text_primary),
+        );
+    }
+    resp
+}
+
+/// Top-bar Debug button with crisp vector red indicator (zero missing glyphs).
+pub fn ds_debug_pill_button(ui: &mut egui::Ui, palette: ThemePalette) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(68.0, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if resp.hovered() {
+            to_color(palette.bg_elevated)
+        } else {
+            to_color(palette.bg_panel)
+        };
+        p.rect_filled(rect, CornerRadius::same(6), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, to_color(palette.border)),
+            StrokeKind::Inside,
+        );
+        let red = to_color(palette.danger);
+        let cx = rect.left() + 13.0;
+        let cy = rect.center().y;
+        p.circle_filled(pos2(cx, cy), 3.6, red);
+        p.circle_stroke(pos2(cx, cy), 5.4, Stroke::new(1.0, red.linear_multiply(0.55)));
+        p.text(
+            pos2(rect.left() + 24.0, cy),
+            Align2::LEFT_CENTER,
+            "Debug",
+            FontId::new(11.8, FontFamily::Proportional),
+            to_color(palette.text_primary),
+        );
+    }
+    resp
+}
+
+/// Small 24x24 ghost vector icon button for panel headers (Refresh, +File, +Folder).
+pub fn ds_small_icon_button(
+    ui: &mut egui::Ui,
+    icon: SmallIcon,
+    tooltip: &str,
+    palette: ThemePalette,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(4), to_color(palette.bg_elevated));
+        }
+        let col = if resp.hovered() {
+            to_color(palette.text_primary)
+        } else {
+            to_color(palette.text_muted)
+        };
+        let s = Stroke::new(1.3, col);
+        let c = rect.center();
+        match icon {
+            SmallIcon::Refresh => {
+                // Clean circular arrow made of 2 arcs + arrowhead
+                p.circle_stroke(c, 4.8, s);
+                // Break gap + arrowhead top-right
+                p.rect_filled(
+                    Rect::from_center_size(pos2(c.x + 4.5, c.y - 2.5), vec2(3.5, 3.5)),
+                    CornerRadius::ZERO,
+                    if resp.hovered() {
+                        to_color(palette.bg_elevated)
+                    } else {
+                        to_color(palette.bg_panel)
+                    },
+                );
+                p.line_segment([pos2(c.x + 2.0, c.y - 5.8), pos2(c.x + 5.2, c.y - 3.6)], s);
+                p.line_segment([pos2(c.x + 5.2, c.y - 3.6), pos2(c.x + 2.5, c.y - 1.5)], s);
+            }
+            SmallIcon::NewFile => {
+                let r = Rect::from_center_size(pos2(c.x - 1.0, c.y), vec2(9.0, 11.0));
+                p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+                p.line_segment([pos2(c.x + 3.5, c.y + 1.0), pos2(c.x + 3.5, c.y + 6.0)], s);
+                p.line_segment([pos2(c.x + 1.0, c.y + 3.5), pos2(c.x + 6.0, c.y + 3.5)], s);
+            }
+            SmallIcon::NewFolder => {
+                let r = Rect::from_min_max(pos2(c.x - 5.5, c.y - 2.5), pos2(c.x + 5.5, c.y + 4.5));
+                p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+                p.line_segment([pos2(c.x - 5.5, c.y - 2.5), pos2(c.x - 4.0, c.y - 4.5)], s);
+                p.line_segment([pos2(c.x - 4.0, c.y - 4.5), pos2(c.x, c.y - 4.5)], s);
+                p.line_segment([pos2(c.x, c.y - 0.5), pos2(c.x, c.y + 3.0)], s);
+                p.line_segment([pos2(c.x - 1.8, c.y + 1.2), pos2(c.x + 1.8, c.y + 1.2)], s);
+            }
+        }
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Crisp vector Explorer directory row with chevron + folder icon (zero missing glyphs).
+pub fn ds_explorer_dir_row(
+    ui: &mut egui::Ui,
+    depth: usize,
+    name: &str,
+    expanded: bool,
+    palette: ThemePalette,
+) -> Response {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(4), to_color(palette.bg_elevated));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let base_x = rect.left() + 6.0 + (depth as f32) * 14.0;
+        let cy = rect.center().y;
+        let chev_stroke = Stroke::new(1.3, to_color(palette.text_muted));
+        if expanded {
+            p.line_segment([pos2(base_x, cy - 1.8), pos2(base_x + 3.2, cy + 1.8)], chev_stroke);
+            p.line_segment([pos2(base_x + 3.2, cy + 1.8), pos2(base_x + 6.4, cy - 1.8)], chev_stroke);
+        } else {
+            p.line_segment([pos2(base_x + 1.5, cy - 3.2), pos2(base_x + 5.0, cy)], chev_stroke);
+            p.line_segment([pos2(base_x + 5.0, cy), pos2(base_x + 1.5, cy + 3.2)], chev_stroke);
+        }
+
+        // Crisp mini folder outline
+        let fx = base_x + 12.0;
+        let f_col = if expanded {
+            to_color(palette.accent)
+        } else {
+            to_color(palette.text_muted)
+        };
+        let fs = Stroke::new(1.15, f_col);
+        p.rect_stroke(
+            Rect::from_min_max(pos2(fx, cy - 3.0), pos2(fx + 10.5, cy + 4.5)),
+            CornerRadius::same(1),
+            fs,
+            StrokeKind::Middle,
+        );
+        p.line_segment([pos2(fx, cy - 3.0), pos2(fx + 1.5, cy - 4.8)], fs);
+        p.line_segment([pos2(fx + 1.5, cy - 4.8), pos2(fx + 5.0, cy - 4.8)], fs);
+
+        p.text(
+            pos2(fx + 15.5, cy),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(12.2, FontFamily::Proportional),
+            to_color(palette.text_primary),
+        );
+    }
+    resp
+}
+
+/// Crisp Explorer file row with language micro-badge and full-width hover highlight.
+pub fn ds_explorer_file_row(
+    ui: &mut egui::Ui,
+    depth: usize,
+    badge: &str,
+    badge_color: Color32,
+    name: &str,
+    palette: ThemePalette,
+) -> Response {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(4), to_color(palette.bg_elevated));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let base_x = rect.left() + 18.0 + (depth as f32) * 14.0;
+        let cy = rect.center().y;
+        p.text(
+            pos2(base_x, cy),
+            Align2::LEFT_CENTER,
+            badge,
+            FontId::new(10.0, FontFamily::Monospace),
+            badge_color,
+        );
+        p.text(
+            pos2(base_x + 22.0, cy),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(12.2, FontFamily::Proportional),
+            to_color(palette.text_primary),
+        );
+    }
+    resp
+}
+
+/// Status bar colored dot painted natively (zero missing glyphs).
+pub fn ds_status_dot(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().circle_filled(rect.center(), 3.4, color);
+    }
 }
 
 /// Underlined panel sub-tab (Zed / `IntelliJ` New UI style).
@@ -278,7 +652,7 @@ pub fn ds_panel_tab(
             p.rect_filled(
                 rect.shrink2(vec2(1.0, 2.0)),
                 CornerRadius::same(4),
-                to_color(palette.bg_elevated).linear_multiply(0.65),
+                to_color(palette.bg_elevated).linear_multiply(0.75),
             );
         }
         let text_pos = pos2(
@@ -321,10 +695,12 @@ pub fn ds_editor_tab(
     let title_galley = ui.fonts_mut(|f| f.layout_no_wrap(title.to_owned(), title_font, title_color));
     let badge_galley = ui.fonts_mut(|f| f.layout_no_wrap(badge.to_owned(), badge_font, badge_color));
 
-    let width = (12.0 + badge_galley.size().x + 7.0 + title_galley.size().x + 28.0).clamp(92.0, 240.0);
+    let width =
+        (12.0 + badge_galley.size().x + 7.0 + title_galley.size().x + 28.0).clamp(92.0, 240.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
 
-    let close_rect = Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(16.0, 16.0));
+    let close_rect =
+        Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(16.0, 16.0));
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let close_hovered = pointer_pos.is_some_and(|p| close_rect.contains(p));
     let mut clicked = false;
@@ -351,13 +727,11 @@ pub fn ds_editor_tab(
         };
         p.rect_filled(rect, CornerRadius::ZERO, bg);
 
-        // Right hairline divider between tabs
         p.line_segment(
             [pos2(rect.right(), rect.top() + 5.0), pos2(rect.right(), rect.bottom() - 5.0)],
             Stroke::new(1.0, to_color(palette.border)),
         );
 
-        // Active top indicator (VS Code / Zed / IntelliJ style)
         if active {
             p.line_segment(
                 [pos2(rect.left(), rect.top() + 1.0), pos2(rect.right(), rect.top() + 1.0)],
@@ -370,18 +744,15 @@ pub fn ds_editor_tab(
             );
         }
 
-        // Language micro-badge
         let bx = rect.left() + 10.0;
         let by = rect.center().y - badge_galley.size().y * 0.5;
         let badge_w = badge_galley.size().x;
         p.galley(pos2(bx, by), badge_galley, Color32::WHITE);
 
-        // Title
         let tx = bx + badge_w + 7.0;
         let ty = rect.center().y - title_galley.size().y * 0.5;
         p.galley(pos2(tx, ty), title_galley, Color32::WHITE);
 
-        // Dirty dot or Close ×
         if dirty && !resp.hovered() && !close_hovered {
             p.circle_filled(close_rect.center(), 3.2, to_color(palette.accent_secondary));
         } else if active || resp.hovered() || close_hovered {
@@ -395,8 +766,14 @@ pub fn ds_editor_tab(
             };
             let c = close_rect.center();
             let r = 3.5;
-            p.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], Stroke::new(1.2, x_col));
-            p.line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], Stroke::new(1.2, x_col));
+            p.line_segment(
+                [pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)],
+                Stroke::new(1.2, x_col),
+            );
+            p.line_segment(
+                [pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)],
+                Stroke::new(1.2, x_col),
+            );
         }
     }
 
@@ -411,7 +788,7 @@ pub fn ds_command_pill(
     width: f32,
     palette: ThemePalette,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.clamp(160.0, 360.0), 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.clamp(150.0, 340.0), 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if resp.hovered() {
@@ -420,19 +797,26 @@ pub fn ds_command_pill(
             to_color(palette.bg_panel)
         };
         let border = if resp.hovered() {
-            to_color(palette.accent).linear_multiply(0.55)
+            to_color(palette.accent).linear_multiply(0.6)
         } else {
             to_color(palette.border)
         };
         p.rect_filled(rect, CornerRadius::same(6), bg);
-        p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
 
-        // Mini search loupe icon
         let icon_center = pos2(rect.left() + 13.0, rect.center().y - 0.5);
         let icon_col = to_color(palette.text_muted);
         p.circle_stroke(icon_center, 4.0, Stroke::new(1.2, icon_col));
         p.line_segment(
-            [pos2(icon_center.x + 2.8, icon_center.y + 2.8), pos2(icon_center.x + 5.6, icon_center.y + 5.6)],
+            [
+                pos2(icon_center.x + 2.8, icon_center.y + 2.8),
+                pos2(icon_center.x + 5.6, icon_center.y + 5.6),
+            ],
             Stroke::new(1.3, icon_col),
         );
 
@@ -444,7 +828,6 @@ pub fn ds_command_pill(
             to_color(palette.text_muted),
         );
 
-        // Right-aligned kbd hint
         p.text(
             pos2(rect.right() - 10.0, rect.center().y),
             Align2::RIGHT_CENTER,
@@ -483,7 +866,7 @@ pub fn ds_rail_button(
     tooltip: &str,
     palette: ThemePalette,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if active {
@@ -492,7 +875,6 @@ pub fn ds_rail_button(
                 CornerRadius::same(6),
                 to_color(palette.bg_elevated),
             );
-            // Crisp left active accent pill
             p.rect_filled(
                 Rect::from_min_max(
                     pos2(rect.left() - 2.0, rect.top() + 7.0),
@@ -505,7 +887,7 @@ pub fn ds_rail_button(
             p.rect_filled(
                 rect.shrink(2.0),
                 CornerRadius::same(6),
-                to_color(palette.bg_elevated).linear_multiply(0.65),
+                to_color(palette.bg_elevated).linear_multiply(0.75),
             );
         }
 
@@ -527,7 +909,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
     let s = Stroke::new(1.35, color);
     match icon {
         RailIcon::Explorer => {
-            // Folder outline
             let body = Rect::from_min_max(pos2(c.x - 7.0, c.y - 3.5), pos2(c.x + 7.0, c.y + 6.0));
             p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
             p.line_segment([pos2(c.x - 7.0, c.y - 3.5), pos2(c.x - 5.5, c.y - 6.0)], s);
@@ -535,7 +916,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.line_segment([pos2(c.x - 0.5, c.y - 6.0), pos2(c.x + 1.0, c.y - 3.5)], s);
         }
         RailIcon::Outline => {
-            // Structured symbol bars
             p.line_segment([pos2(c.x - 6.5, c.y - 5.0), pos2(c.x + 6.5, c.y - 5.0)], s);
             p.line_segment([pos2(c.x - 3.0, c.y - 1.5), pos2(c.x + 6.5, c.y - 1.5)], s);
             p.line_segment([pos2(c.x - 3.0, c.y + 2.0), pos2(c.x + 5.0, c.y + 2.0)], s);
@@ -545,10 +925,12 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
         }
         RailIcon::Search => {
             p.circle_stroke(pos2(c.x - 1.5, c.y - 1.5), 5.0, s);
-            p.line_segment([pos2(c.x + 2.2, c.y + 2.2), pos2(c.x + 6.5, c.y + 6.5)], Stroke::new(1.6, color));
+            p.line_segment(
+                [pos2(c.x + 2.2, c.y + 2.2), pos2(c.x + 6.5, c.y + 6.5)],
+                Stroke::new(1.6, color),
+            );
         }
         RailIcon::Git => {
-            // Git branch graph: 3 nodes + fork
             let top_l = pos2(c.x - 4.0, c.y - 5.0);
             let bot_l = pos2(c.x - 4.0, c.y + 5.0);
             let top_r = pos2(c.x + 4.5, c.y - 2.5);
@@ -559,7 +941,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.circle_stroke(top_r, 2.2, s);
         }
         RailIcon::Debug => {
-            // Clean play + bug/breakpoint ring
             p.circle_stroke(c, 6.2, s);
             p.add(egui::Shape::convex_polygon(
                 vec![
@@ -572,7 +953,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             ));
         }
         RailIcon::Terminal => {
-            // Rounded terminal box with >_
             let frame = Rect::from_center_size(c, vec2(14.0, 11.5));
             p.rect_stroke(frame, CornerRadius::same(2), s, StrokeKind::Middle);
             p.line_segment([pos2(c.x - 4.0, c.y - 2.5), pos2(c.x - 1.2, c.y)], s);
@@ -580,7 +960,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.line_segment([pos2(c.x + 0.5, c.y + 2.5), pos2(c.x + 4.2, c.y + 2.5)], s);
         }
         RailIcon::Ai => {
-            // 4-point crisp AI sparkle diamond
             let pts = vec![
                 pos2(c.x, c.y - 7.0),
                 pos2(c.x + 2.1, c.y - 2.1),
@@ -594,7 +973,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.add(egui::Shape::closed_line(pts, s));
         }
         RailIcon::Tasks => {
-            // Bolt / run checklist
             p.line_segment([pos2(c.x + 1.0, c.y - 6.5), pos2(c.x - 4.0, c.y + 0.5)], s);
             p.line_segment([pos2(c.x - 4.0, c.y + 0.5), pos2(c.x + 0.5, c.y + 0.5)], s);
             p.line_segment([pos2(c.x + 0.5, c.y + 0.5), pos2(c.x - 1.5, c.y + 6.5)], s);
@@ -602,7 +980,6 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.line_segment([pos2(c.x + 4.5, c.y - 1.0), pos2(c.x + 0.2, c.y - 1.0)], s);
         }
         RailIcon::FolderOpen => {
-            // Folder + small '+' badge
             let body = Rect::from_min_max(pos2(c.x - 6.5, c.y - 3.0), pos2(c.x + 6.5, c.y + 5.5));
             p.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
             p.line_segment([pos2(c.x, c.y - 0.5), pos2(c.x, c.y + 3.5)], s);
@@ -639,7 +1016,12 @@ pub fn ds_action_card(
             to_color(palette.border)
         };
         p.rect_filled(rect, CornerRadius::same(8), bg);
-        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, border), StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
 
         paint_rail_icon(
             p,

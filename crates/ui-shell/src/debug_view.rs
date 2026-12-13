@@ -1,3 +1,4 @@
+use crate::design_system::{ds_primary_button, ds_status_dot};
 use crate::to_color;
 use creatingj_settings::ThemePalette;
 use creatingj_syntax::LanguageId;
@@ -369,6 +370,24 @@ pub fn discover_run_debug_configs(
         });
     }
 
+    if root.join("manage.py").is_file() {
+        configs.push(RunDebugConfig {
+            name: "Django: runserver".to_owned(),
+            language: "Python / Django",
+            run_command: "python manage.py runserver".to_owned(),
+            debug_command: "python -m pdb manage.py runserver --noreload".to_owned(),
+            debugger_kind: DebuggerKind::Pdb,
+        });
+    } else if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() {
+        configs.push(RunDebugConfig {
+            name: "Python: pytest".to_owned(),
+            language: "Python",
+            run_command: "pytest".to_owned(),
+            debug_command: "python -m pytest --pdb".to_owned(),
+            debugger_kind: DebuggerKind::Pdb,
+        });
+    }
+
     if root.join("pubspec.yaml").is_file() {
         configs.push(RunDebugConfig {
             name: "Flutter App".to_owned(),
@@ -455,17 +474,7 @@ pub fn render_debug_tab(
             }
         } else {
             let can_start = workspace_root.is_some() && state.active_config().is_some();
-            if ui
-                .add_enabled(
-                    can_start,
-                    egui::Button::new(
-                        RichText::new("● Iniciar Debug (F5)")
-                            .small()
-                            .strong()
-                            .color(to_color(palette.success)),
-                    ),
-                )
-                .clicked()
+            if ds_primary_button(ui, "Iniciar Debug (F5)", can_start, false, palette).clicked()
                 && let (Some(root), Some(cfg)) = (workspace_root, state.active_config().cloned())
                 && let Err(err) =
                     state.start_debug(root, &cfg.debug_command, breakpoints, ui.ctx().clone())
@@ -524,11 +533,7 @@ pub fn render_debug_tab(
                     .show(ui, |ui| {
                         for bp in breakpoints {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("●")
-                                        .small()
-                                        .color(to_color(palette.danger)),
-                                );
+                                ds_status_dot(ui, to_color(palette.danger));
                                 if ui
                                     .selectable_label(
                                         false,

@@ -1,3 +1,4 @@
+use crate::design_system::{ds_primary_button, ds_secondary_button, ds_status_dot};
 use crate::editor_view::OpenTab;
 use crate::to_color;
 use creatingj_ai_client::models::{ConversationSummary, CurrentUser};
@@ -561,38 +562,48 @@ pub fn render_ai_sidebar(
     active_tab: Option<&OpenTab>,
     palette: ThemePalette,
 ) {
-    render_ai_auth_bar(ui, state, platform_cfg, palette);
-    ui.separator();
-
-    if state.user.is_some() {
-        render_ai_conversations_bar(ui, state, platform_cfg);
-        ui.separator();
+    if state.user.is_none() {
+        render_ai_login_card(ui, state, platform_cfg, palette);
+        return;
     }
 
-    if let Some(err) = &state.error_line {
-        ui.label(RichText::new(err).small().color(to_color(palette.danger)));
-    }
-    ui.label(
-        RichText::new(&state.status_line)
-            .small()
-            .color(to_color(palette.text_muted)),
-    );
+    render_ai_connected_header(ui, state, platform_cfg, palette);
     ui.add_space(4.0);
 
-    let msg_height = (ui.available_height() - 150.0).max(120.0);
+    if let Some(err) = &state.error_line {
+        Frame::new()
+            .fill(to_color(palette.danger).linear_multiply(0.14))
+            .stroke(Stroke::new(0.5, to_color(palette.danger)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+            });
+        ui.add_space(4.0);
+    }
+
+    let msg_height = (ui.available_height() - 155.0).max(110.0);
     ScrollArea::vertical()
         .id_salt("creatingj_ai_messages")
         .max_height(msg_height)
+        .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
             if state.messages.is_empty() {
-                ui.label(
-                    RichText::new(
-                        "Nenhuma mensagem ainda. O editor continua 100% funcional offline.",
-                    )
-                    .small()
-                    .color(to_color(palette.text_muted)),
-                );
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Como posso ajudar no seu código?")
+                            .strong()
+                            .color(to_color(palette.text_primary)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Use Ctrl+K no editor para edição inline ou pergunte abaixo.")
+                            .small()
+                            .color(to_color(palette.text_muted)),
+                    );
+                });
             }
             for msg in &state.messages {
                 render_chat_bubble(ui, msg, palette);
@@ -600,109 +611,178 @@ pub fn render_ai_sidebar(
             }
         });
 
-    ui.separator();
+    ui.add_space(6.0);
     render_ai_composer(ui, state, platform_cfg, active_tab, palette);
 }
 
-fn render_ai_auth_bar(
+#[allow(clippy::too_many_lines)]
+fn render_ai_login_card(
     ui: &mut egui::Ui,
     state: &mut AiPanelState,
     cfg: &PlatformSettings,
     palette: ThemePalette,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    ui.add_space(8.0);
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Conectar ao CreatingJ")
+                    .strong()
+                    .color(to_color(palette.text_primary)),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Entre para usar Chat IA, Inline Edit (Ctrl+K), Agente e Memórias.")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+            ui.add_space(10.0);
+
+            ui.label(
+                RichText::new("Email")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+            ui.add(
+                TextEdit::singleline(&mut state.email_input)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("voce@exemplo.com"),
+            );
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new("Senha")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+            let pass_resp = ui.add(
+                TextEdit::singleline(&mut state.password_input)
+                    .password(true)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Sua senha"),
+            );
+            let enter_pressed =
+                pass_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            ui.add_space(10.0);
+            let can_submit = !state.busy_auth
+                && !state.email_input.trim().is_empty()
+                && !state.password_input.is_empty();
+            let submit_label = if state.busy_auth {
+                "Conectando..."
+            } else {
+                "Entrar"
+            };
+            let submit_clicked =
+                ds_primary_button(ui, submit_label, can_submit, true, palette).clicked();
+            if submit_clicked || (enter_pressed && can_submit) {
+                state.trigger_password_login(cfg, ui.ctx().clone());
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ds_secondary_button(ui, "Restaurar sessão", !state.busy_auth, palette).clicked()
+                {
+                    state.trigger_restore(cfg, ui.ctx().clone());
+                }
+                if ds_secondary_button(ui, "Navegador (PKCE)", !state.busy_auth, palette).clicked()
+                {
+                    state.trigger_login(cfg, ui.ctx().clone());
+                }
+            });
+
+            if let Some(err) = &state.error_line {
+                ui.add_space(8.0);
+                ui.label(RichText::new(err).small().color(to_color(palette.danger)));
+            }
+        });
+
+    ui.add_space(10.0);
+    let host = cfg
+        .api_base_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    ui.horizontal(|ui| {
+        ds_status_dot(ui, to_color(palette.text_muted));
         ui.label(
-            RichText::new("Assistente CreatingJ")
-                .strong()
-                .color(to_color(palette.text_primary)),
+            RichText::new(format!("Servidor: {host}"))
+                .small()
+                .monospace()
+                .color(to_color(palette.text_muted)),
         );
-        if state.user.is_some() {
-            if ui.small_button("Sair").clicked() {
-                state.trigger_logout(cfg, ui.ctx().clone());
-            }
-        } else {
-            if ui
-                .add_enabled(!state.busy_auth, egui::Button::new("Restaurar").small())
-                .clicked()
-            {
-                state.trigger_restore(cfg, ui.ctx().clone());
-            }
-            if ui
-                .add_enabled(!state.busy_auth, egui::Button::new("PKCE").small())
-                .clicked()
-            {
-                state.trigger_login(cfg, ui.ctx().clone());
-            }
-        }
     });
     ui.label(
-        RichText::new(format!("API: {}", cfg.api_base_url))
+        RichText::new("O editor, Git, terminal e debug continuam 100% funcionais offline.")
             .small()
-            .monospace()
             .color(to_color(palette.text_muted)),
     );
-    if state.user.is_none() {
-        ui.add_space(4.0);
-        ui.add(
-            TextEdit::singleline(&mut state.email_input)
-                .desired_width(f32::INFINITY)
-                .hint_text("Email da conta CreatingJ"),
-        );
-        let pass_resp = ui.add(
-            TextEdit::singleline(&mut state.password_input)
-                .password(true)
-                .desired_width(f32::INFINITY)
-                .hint_text("Senha"),
-        );
-        let enter_pressed =
-            pass_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let submit_clicked = ui
-            .add_enabled(
-                !state.busy_auth
-                    && !state.email_input.trim().is_empty()
-                    && !state.password_input.is_empty(),
-                egui::Button::new("Entrar com Email e Senha").small(),
-            )
-            .clicked();
-        if submit_clicked || (enter_pressed && !state.busy_auth) {
-            state.trigger_password_login(cfg, ui.ctx().clone());
-        }
-    }
 }
 
-fn render_ai_conversations_bar(
+fn render_ai_connected_header(
     ui: &mut egui::Ui,
     state: &mut AiPanelState,
     cfg: &PlatformSettings,
+    palette: ThemePalette,
 ) {
     let mut selected_to_load: Option<String> = None;
+    let user_name = state
+        .user
+        .as_ref()
+        .map_or_else(|| "Conectado".to_owned(), |u| u.display_name.clone());
+
     ui.horizontal(|ui| {
-        if ui.small_button("Nova").clicked() {
-            state.active_conversation_id = None;
-            state.messages.clear();
-            "Nova conversa pronta.".clone_into(&mut state.status_line);
-        }
-        if ui.small_button("Atualizar").clicked() {
-            state.refresh_conversations(cfg, ui.ctx().clone());
-        }
+        ds_status_dot(ui, to_color(palette.success));
+        ui.label(
+            RichText::new(user_name)
+                .small()
+                .strong()
+                .color(to_color(palette.text_primary)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ds_secondary_button(ui, "Sair", true, palette).clicked() {
+                state.trigger_logout(cfg, ui.ctx().clone());
+            }
+            if ds_secondary_button(ui, "+ Nova", true, palette).clicked() {
+                state.active_conversation_id = None;
+                state.messages.clear();
+                "Nova conversa pronta.".clone_into(&mut state.status_line);
+            }
+        });
     });
+
     if !state.conversations.is_empty() {
+        ui.add_space(4.0);
         let current_title = state
             .active_conversation_id
             .as_deref()
             .and_then(|id| state.conversations.iter().find(|c| c.id == id))
-            .map_or("Nova conversa", |c| c.title.as_str());
-        egui::ComboBox::from_id_salt("creatingj_conv_select")
-            .selected_text(current_title)
-            .width(240.0)
-            .show_ui(ui, |ui| {
-                for conv in &state.conversations {
-                    let is_sel = state.active_conversation_id.as_deref() == Some(conv.id.as_str());
-                    if ui.selectable_label(is_sel, &conv.title).clicked() && !is_sel {
-                        selected_to_load = Some(conv.id.clone());
+            .map_or_else(|| "Nova conversa".to_owned(), |c| c.title.clone());
+        let mut trigger_sync = false;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("creatingj_conv_select")
+                .selected_text(RichText::new(&current_title).small())
+                .width((ui.available_width() - 78.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    for conv in &state.conversations {
+                        let is_sel =
+                            state.active_conversation_id.as_deref() == Some(conv.id.as_str());
+                        if ui.selectable_label(is_sel, &conv.title).clicked() && !is_sel {
+                            selected_to_load = Some(conv.id.clone());
+                        }
                     }
-                }
-            });
+                });
+            if ds_secondary_button(ui, "Sync", true, palette).clicked() {
+                trigger_sync = true;
+            }
+        });
+        if trigger_sync {
+            state.refresh_conversations(cfg, ui.ctx().clone());
+        }
     }
     if let Some(id) = selected_to_load {
         state.load_conversation(cfg, id, ui.ctx().clone());
@@ -719,12 +799,13 @@ fn render_chat_bubble(ui: &mut egui::Ui, msg: &ChatMessageItem, palette: ThemePa
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, to_color(palette.border)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let role_header = match (is_user, msg.tokens) {
                 (true, _) => "Você".to_owned(),
-                (false, Some(t)) => format!("CreatingJ ({t} tokens)"),
+                (false, Some(t)) => format!("CreatingJ · {t} tok"),
                 (false, None) => "CreatingJ".to_owned(),
             };
             ui.label(
@@ -737,6 +818,7 @@ fn render_chat_bubble(ui: &mut egui::Ui, msg: &ChatMessageItem, palette: ThemePa
                         palette.success
                     })),
             );
+            ui.add_space(2.0);
             ui.label(
                 RichText::new(&msg.content)
                     .small()
@@ -752,57 +834,57 @@ fn render_ai_composer(
     active_tab: Option<&OpenTab>,
     palette: ThemePalette,
 ) {
-    ui.checkbox(
-        &mut state.include_editor_context,
-        "Anexar contexto do editor",
-    );
-
     let mut context_payload: Option<String> = None;
+    let mut context_badge: Option<(String, egui::Color32)> = None;
     if state.include_editor_context {
         match build_editor_context_preview(active_tab, cfg.max_context_bytes) {
             Ok(Some(preview)) => {
-                ui.label(
-                    RichText::new(format!("Destino: {} ({})", cfg.api_base_url, preview.label))
-                        .small()
-                        .color(to_color(palette.accent)),
-                );
+                context_badge = Some((preview.label, to_color(palette.accent)));
                 context_payload = Some(preview.payload);
             }
-            Ok(None) => {
-                ui.label(
-                    RichText::new("Nenhum arquivo aberto para anexar.")
-                        .small()
-                        .color(to_color(palette.text_muted)),
-                );
-            }
+            Ok(None) => {}
             Err(blocked_msg) => {
-                ui.label(
-                    RichText::new(blocked_msg)
-                        .small()
-                        .color(to_color(palette.warning)),
-                );
+                context_badge = Some((blocked_msg, to_color(palette.warning)));
             }
         }
     }
 
-    ui.add_enabled(
-        state.user.is_some() && !state.streaming,
-        TextEdit::multiline(&mut state.prompt_input)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .hint_text("Pergunte à CreatingJ..."),
-    );
-
-    ui.horizontal(|ui| {
-        if state.streaming {
-            if ui.button("Parar").clicked() {
-                state.cancel_stream(cfg);
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some((badge, col)) = context_badge {
+                ui.label(RichText::new(badge).small().color(col));
+                ui.add_space(3.0);
             }
-        } else if ui
-            .add_enabled(state.user.is_some(), egui::Button::new("Enviar"))
-            .clicked()
-        {
-            state.trigger_send(cfg, context_payload, ui.ctx().clone());
-        }
-    });
+
+            ui.add_enabled(
+                !state.streaming,
+                TextEdit::multiline(&mut state.prompt_input)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .frame(Frame::NONE)
+                    .hint_text("Pergunte ou peça uma refatoração..."),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut state.include_editor_context, "Anexar arquivo");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.streaming {
+                        if ds_secondary_button(ui, "Parar", true, palette).clicked() {
+                            state.cancel_stream(cfg);
+                        }
+                    } else {
+                        let can_send = !state.prompt_input.trim().is_empty();
+                        if ds_primary_button(ui, "Enviar", can_send, false, palette).clicked() {
+                            state.trigger_send(cfg, context_payload, ui.ctx().clone());
+                        }
+                    }
+                });
+            });
+        });
 }

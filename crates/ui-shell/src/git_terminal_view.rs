@@ -1,3 +1,4 @@
+use crate::design_system::{SmallIcon, ds_small_icon_button};
 use crate::to_color;
 use creatingj_ai_client::CreatingJApiClient;
 use creatingj_ai_client::redact::redact_secrets;
@@ -139,7 +140,7 @@ pub fn render_git_tab(
     let mut refresh_needed = false;
 
     ui.horizontal_wrapped(|ui| {
-        if ui.small_button("↻").on_hover_text("Atualizar Git").clicked() {
+        if ds_small_icon_button(ui, SmallIcon::Refresh, "Atualizar Git", palette).clicked() {
             refresh_needed = true;
         }
         if ui.small_button("+ Branch").on_hover_text("Criar nova branch registrando origem exata").clicked() {
