@@ -323,13 +323,18 @@ pub struct LspClient {
 
 impl LspClient {
     pub fn spawn(spec: &LspServerSpec, workspace_root: &Path) -> Result<Self, LspError> {
-        let mut child = Command::new(&spec.program)
-            .args(&spec.args)
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn()?;
 
         let stdin: ChildStdin = child.stdin.take().ok_or(LspError::Disconnected)?;
         let stdout = child.stdout.take().ok_or(LspError::Disconnected)?;

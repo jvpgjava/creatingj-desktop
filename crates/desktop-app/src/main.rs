@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use creatingj_settings::{StudioSettings, default_settings_path};
 use creatingj_syntax::{LanguageId, LexerState, highlight_line};
 use creatingj_telemetry::{BaselineReport, measure_current_process_rss_kib};

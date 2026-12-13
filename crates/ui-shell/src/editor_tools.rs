@@ -272,6 +272,11 @@ pub fn format_file_on_demand(
     for (prog, args) in candidates {
         let mut cmd = Command::new(prog);
         cmd.args(*args).arg(&path_str).current_dir(cwd);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         match cmd.output() {
             Ok(out) if out.status.success() => {
                 return Ok(format!("Formatado com {prog}."));

@@ -78,6 +78,7 @@ pub enum PaletteAction {
     FocusSidebarSearch,
     FocusSidebarGit,
     FocusSidebarOutline,
+    FocusSidebarHttp,
 }
 
 #[derive(Default)]
@@ -148,6 +149,12 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Editor: Alternar Formatar ao Salvar",
         shortcut: "",
         action: || PaletteAction::ToggleFormatOnSave,
+    },
+    PaletteCommand {
+        id: "http:open-bruno",
+        label: "API Client (Bruno): Abrir Coleções & Requisições HTTP (.bru)",
+        shortcut: "",
+        action: || PaletteAction::FocusSidebarHttp,
     },
     PaletteCommand {
         id: "file:new",

@@ -152,6 +152,11 @@ impl DebugPanelState {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", trimmed]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
             c
         } else {
             let mut c = Command::new("sh");

@@ -243,8 +243,9 @@ where
 fn build_shell_command(command_line: &str) -> Command {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command_line]);
+        cmd.args(["/C", command_line]).creation_flags(0x0800_0000);
         cmd
     }
     #[cfg(not(target_os = "windows"))]

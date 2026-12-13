@@ -15,6 +15,7 @@ pub enum RailIcon {
     Outline,
     Search,
     Git,
+    HttpClient,
     Debug,
     Terminal,
     Ai,
@@ -1068,6 +1069,14 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
             p.circle_stroke(top_l, 2.2, s);
             p.circle_stroke(bot_l, 2.2, s);
             p.circle_stroke(top_r, 2.2, s);
+        }
+        RailIcon::HttpClient => {
+            // Crisp globe / API network icon
+            p.circle_stroke(c, 6.2, s);
+            p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], s);
+            p.line_segment([pos2(c.x, c.y - 6.0), pos2(c.x, c.y + 6.0)], s);
+            p.line_segment([pos2(c.x - 4.4, c.y - 3.0), pos2(c.x + 4.4, c.y - 3.0)], s);
+            p.line_segment([pos2(c.x - 4.4, c.y + 3.0), pos2(c.x + 4.4, c.y + 3.0)], s);
         }
         RailIcon::Debug => {
             p.circle_stroke(c, 6.2, s);

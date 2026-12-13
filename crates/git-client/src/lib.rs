@@ -942,7 +942,14 @@ fn validate_repo_rel_path(root: &Path, relative_path: &Path) -> Result<(), GitEr
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, GitError> {
-    let output = Command::new("git").args(args).current_dir(root).output()?;
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(root);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(GitError::CommandFailed(if stderr.is_empty() {

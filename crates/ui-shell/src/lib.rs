@@ -5,6 +5,7 @@ mod design_system;
 mod editor_tools;
 mod editor_view;
 mod git_terminal_view;
+mod http_client_view;
 mod inline_ai_view;
 mod local_history;
 mod memories_view;
@@ -52,6 +53,7 @@ use git_terminal_view::{
     GitUiAction, GitUiState, TerminalUiAction, render_colored_diff, render_git_tab,
     render_terminal_tab,
 };
+use http_client_view::{HttpClientState, render_http_sidebar, render_http_workbench};
 use inline_ai_view::{
     InlineAiAction, InlineAiState, LspPopupState, SideBySideDiffState, render_inline_ai_bar,
     render_lsp_popup, render_side_by_side_diff,
@@ -76,6 +78,7 @@ pub enum SidebarTab {
     Outline,
     Search,
     Git,
+    HttpClient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +153,7 @@ pub struct StudioShellApp {
     pre_zen_docks: (bool, bool, bool),
     right_tab: RightPanelTab,
     git_state: GitUiState,
+    http_state: HttpClientState,
     terminals: Vec<TerminalTab>,
     active_terminal: usize,
     next_terminal_id: u64,
@@ -194,6 +198,7 @@ impl StudioShellApp {
             pre_zen_docks: (true, true, true),
             right_tab: RightPanelTab::Chat,
             git_state: GitUiState::default(),
+            http_state: HttpClientState::default(),
             terminals: vec![TerminalTab {
                 id: 1,
                 title: "Terminal 1".to_owned(),
@@ -289,6 +294,7 @@ impl StudioShellApp {
                 self.workspace_tasks = discover_workspace_tasks(tree.root());
                 self.debug_state.refresh_configs(tree.root(), None);
                 self.git_state.refresh(tree.root());
+                self.http_state.refresh_workspace(tree.root());
                 self.settings.push_recent_workspace(tree.root());
                 if let Some(cfg_path) = default_settings_path() {
                     let _ = self.settings.save_atomic(&cfg_path);
@@ -1164,6 +1170,11 @@ impl StudioShellApp {
                 self.settings.show_sidebar = true;
                 self.sidebar_tab = SidebarTab::Outline;
             }
+            PaletteAction::FocusSidebarHttp => {
+                self.settings.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::HttpClient;
+                self.http_state.workbench_open = true;
+            }
             PaletteAction::OpenInlineAi => {
                 if let Some(idx) = self.active_tab
                     && let Some(tab) = self.tabs.get_mut(idx)
@@ -1585,6 +1596,7 @@ impl StudioShellApp {
                         (SidebarTab::Outline, RailIcon::Outline, "Outline de Símbolos (Ctrl+Shift+O)"),
                         (SidebarTab::Search, RailIcon::Search, "Busca & Substituição Global (Ctrl+Shift+H)"),
                         (SidebarTab::Git, RailIcon::Git, "Git, Commits & Linhagem de Branch"),
+                        (SidebarTab::HttpClient, RailIcon::HttpClient, "API Client · Bruno (.bru)"),
                     ] {
                         let active = self.settings.show_sidebar && self.sidebar_tab == tab;
                         if ds_rail_button(ui, icon, active, tip, palette).clicked() {
@@ -1593,6 +1605,9 @@ impl StudioShellApp {
                             } else {
                                 self.settings.show_sidebar = true;
                                 self.sidebar_tab = tab;
+                                if tab == SidebarTab::HttpClient {
+                                    self.http_state.workbench_open = true;
+                                }
                             }
                         }
                     }
@@ -1895,6 +1910,7 @@ impl StudioShellApp {
                             SidebarTab::Outline => "OUTLINE",
                             SidebarTab::Search => "BUSCA GLOBAL",
                             SidebarTab::Git => "CONTROLE DE VERSÃO",
+                            SidebarTab::HttpClient => "API CLIENT · BRUNO",
                         };
                         ui.label(
                             RichText::new(header_title)
@@ -1995,6 +2011,14 @@ impl StudioShellApp {
                                         pending_action = Some(SidebarAction::Notice(msg));
                                     }
                                 }
+                            }
+                        }
+                        SidebarTab::HttpClient => {
+                            let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+                            if let Some(msg) =
+                                render_http_sidebar(ui, &mut self.http_state, root, palette)
+                            {
+                                pending_action = Some(SidebarAction::Notice(msg));
                             }
                         }
                     }
@@ -2442,6 +2466,17 @@ impl StudioShellApp {
             .show(ui, |ui| {
                 ds_island_frame(palette, true, 0).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
+                    if self.http_state.workbench_open {
+                        if let Some(msg) = render_http_workbench(
+                            ui,
+                            &mut self.http_state,
+                            workspace_root.as_deref(),
+                            palette,
+                        ) {
+                            self.status_notice = Some(msg);
+                        }
+                        return;
+                    }
                     if let Some(diff) = &self.sbs_diff {
                         if render_side_by_side_diff(ui, diff, palette) {
                             self.sbs_diff = None;
@@ -2955,6 +2990,9 @@ impl eframe::App for StudioShellApp {
         self.memories_state.poll_events();
         self.inline_ai.poll_events();
         if let Some(msg) = self.git_state.poll_ai_commit() {
+            self.status_notice = Some(msg);
+        }
+        if let Some(msg) = self.http_state.poll_response() {
             self.status_notice = Some(msg);
         }
 

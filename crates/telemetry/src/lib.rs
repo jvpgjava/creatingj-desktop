@@ -99,9 +99,11 @@ pub fn measure_current_process_rss_kib() -> Option<u64> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let pid = std::process::id();
         let output = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(0x0800_0000)
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
