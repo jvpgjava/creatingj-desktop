@@ -348,6 +348,100 @@ impl TextEditor {
         self.preferred_col = None;
     }
 
+    /// Inserts text with VS Code / `IntelliJ`-style auto-closing pairs & selection surround.
+    pub fn insert_text_smart(&mut self, text: &str, auto_close_pairs: bool) {
+        if !auto_close_pairs || !self.extra_selections.is_empty() || text.chars().count() != 1 {
+            self.insert_text(text);
+            return;
+        }
+        let Some(ch) = text.chars().next() else {
+            return;
+        };
+        let closing_for = |c: char| match c {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '`' => Some('`'),
+            _ => None,
+        };
+
+        if !self.selection.is_empty()
+            && let Some(close) = closing_for(ch)
+        {
+            let selected = self.selected_text();
+            let r = self.selection.range();
+            let wrapped = format!("{ch}{selected}{close}");
+            if self.buffer.replace(r, &wrapped).is_ok() {
+                let inner_start = r.start + 1;
+                let inner_end = inner_start + selected.chars().count();
+                self.selection = Selection {
+                    anchor: inner_start,
+                    head: inner_end,
+                };
+                self.preferred_col = None;
+            }
+            return;
+        }
+
+        if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`') {
+            let pos = self.selection.head;
+            if pos < self.buffer.len_chars()
+                && self.buffer.slice_chars(TextRange::normalized(pos, pos + 1)) == ch.to_string()
+            {
+                self.selection = Selection::caret(pos + 1);
+                self.preferred_col = None;
+                return;
+            }
+        }
+
+        if let Some(close) = closing_for(ch) {
+            let pos = self.selection.head;
+            let next_ch = if pos < self.buffer.len_chars() {
+                self.buffer
+                    .slice_chars(TextRange::normalized(pos, pos + 1))
+                    .chars()
+                    .next()
+            } else {
+                None
+            };
+            let allow_close = next_ch.is_none_or(|n| {
+                n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
+            });
+            if allow_close {
+                let pair = format!("{ch}{close}");
+                if let Ok(new_pos) = self.buffer.replace(self.selection.range(), &pair) {
+                    self.selection = Selection::caret(new_pos.saturating_sub(1));
+                    self.preferred_col = None;
+                }
+                return;
+            }
+        }
+
+        self.insert_text(text);
+    }
+
+    /// Backspace that also removes matching auto-closed delimiter when deleting an empty pair.
+    pub fn backspace_smart(&mut self, auto_close_pairs: bool) {
+        if auto_close_pairs && self.extra_selections.is_empty() && self.selection.is_empty() {
+            let pos = self.selection.head;
+            if pos > 0 && pos < self.buffer.len_chars() {
+                let pair = self
+                    .buffer
+                    .slice_chars(TextRange::normalized(pos - 1, pos + 1));
+                if matches!(pair.as_str(), "()" | "[]" | "{}" | "\"\"" | "''" | "``") {
+                    if self.buffer.delete(TextRange::normalized(pos - 1, pos + 1)).is_ok() {
+                        self.selection = Selection::caret(pos - 1);
+                        self.preferred_col = None;
+                    }
+                    return;
+                }
+            }
+        }
+        self.backspace();
+    }
+
     pub fn insert_newline_with_indent(&mut self, tab_size: usize, insert_spaces: bool) {
         let pt = self.cursor_point();
         let current_line_text = self.buffer.line_text_without_newline(pt.line);
@@ -1000,6 +1094,27 @@ mod tests {
             "fn f() {\n    let val = 1;\n    let bar = val + val;\n}"
         );
         assert_eq!(editor.find_fold_end_line(0), Some(3));
+    }
+
+    #[test]
+    fn supports_auto_close_pairs_surround_and_smart_backspace() {
+        let mut editor = TextEditor::from_text("hello", None);
+        editor.select_all();
+        editor.insert_text_smart("(", true);
+        assert_eq!(editor.buffer().to_lf_string(), "(hello)");
+        assert_eq!(editor.selected_text(), "hello");
+
+        let mut ed2 = TextEditor::from_text("", None);
+        ed2.insert_text_smart("{", true);
+        assert_eq!(ed2.buffer().to_lf_string(), "{}");
+        assert_eq!(ed2.cursor_point().col, 1);
+        ed2.insert_text_smart("}", true);
+        assert_eq!(ed2.buffer().to_lf_string(), "{}");
+        assert_eq!(ed2.cursor_point().col, 2);
+
+        ed2.set_cursor_point(Point { line: 0, col: 1 }, false);
+        ed2.backspace_smart(true);
+        assert_eq!(ed2.buffer().to_lf_string(), "");
     }
 
     #[test]

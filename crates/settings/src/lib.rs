@@ -154,6 +154,12 @@ pub struct EditorSettings {
     pub show_minimap: bool,
     #[serde(default = "default_true")]
     pub show_inline_blame: bool,
+    #[serde(default = "default_true")]
+    pub sticky_scroll: bool,
+    #[serde(default = "default_true")]
+    pub auto_close_pairs: bool,
+    #[serde(default)]
+    pub format_on_save: bool,
 }
 
 impl Default for EditorSettings {
@@ -167,6 +173,9 @@ impl Default for EditorSettings {
             wrap_guide_column: default_wrap_guide(),
             show_minimap: true,
             show_inline_blame: true,
+            sticky_scroll: true,
+            auto_close_pairs: true,
+            format_on_save: false,
         }
     }
 }

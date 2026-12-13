@@ -4,9 +4,10 @@ use creatingj_ai_client::CreatingJApiClient;
 use creatingj_ai_client::redact::redact_secrets;
 use creatingj_ai_client::storage::StoredSession;
 use creatingj_git_client::{
-    GitSummary, SideBySideRow, checkout_branch, commit, create_branch_from_current,
-    diff_against_branch, diff_file, fetch, load_summary, pull, push, side_by_side_file_diff,
-    stage_all, stage_file, staged_diff_for_commit, unstage_file,
+    CommitGraphRow, GitSummary, SideBySideRow, StashEntry, checkout_branch, cherry_pick_commit,
+    commit, create_branch_from_current, diff_against_branch, diff_file, fetch, list_stashes,
+    load_commit_graph, load_summary, pull, push, side_by_side_file_diff, stage_all, stage_file,
+    staged_diff_for_commit, stash_apply, stash_drop, stash_pop, stash_push, unstage_file,
 };
 use creatingj_settings::{PlatformSettings, ThemePalette};
 use creatingj_terminal::{TerminalOrigin, TerminalSession};
@@ -16,13 +17,19 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GitUiState {
     pub summary: Option<GitSummary>,
+    pub stashes: Vec<StashEntry>,
+    pub commit_graph: Vec<CommitGraphRow>,
     pub last_error: Option<String>,
     pub commit_message: String,
     pub new_branch_name: String,
+    pub stash_message: String,
     pub show_new_branch: bool,
     pub show_history: bool,
+    pub show_stashes: bool,
+    pub show_graph: bool,
     pub ai_commit_busy: bool,
     ai_commit_rx: Option<Receiver<Result<String, String>>>,
 }
@@ -32,10 +39,14 @@ impl GitUiState {
         match load_summary(root) {
             Ok(summary) => {
                 self.summary = Some(summary);
+                self.stashes = list_stashes(root);
+                self.commit_graph = load_commit_graph(root, 25);
                 self.last_error = None;
             }
             Err(err) => {
                 self.summary = None;
+                self.stashes.clear();
+                self.commit_graph.clear();
                 self.last_error = Some(err.to_string());
             }
         }
@@ -172,6 +183,23 @@ pub fn render_git_tab(
                 }
                 Err(err) => action = Some(GitUiAction::Notice(format!("Erro push: {err}"))),
             }
+        }
+        let stash_label = if git_state.stashes.is_empty() {
+            "Stash".to_owned()
+        } else {
+            format!("Stash ({})", git_state.stashes.len())
+        };
+        if ui
+            .selectable_label(git_state.show_stashes, RichText::new(stash_label).small())
+            .clicked()
+        {
+            git_state.show_stashes = !git_state.show_stashes;
+        }
+        if ui
+            .selectable_label(git_state.show_graph, RichText::new("Grafo").small())
+            .clicked()
+        {
+            git_state.show_graph = !git_state.show_graph;
         }
     });
 
@@ -441,6 +469,24 @@ pub fn render_git_tab(
         ui.separator();
     }
 
+    if git_state.show_stashes {
+        if let Some(stash_act) =
+            render_git_stash_section(ui, root, git_state, palette, &mut refresh_needed)
+        {
+            action = Some(stash_act);
+        }
+        ui.separator();
+    }
+
+    if git_state.show_graph {
+        if let Some(graph_act) =
+            render_commit_graph_section(ui, root, &git_state.commit_graph, palette, &mut refresh_needed)
+        {
+            action = Some(graph_act);
+        }
+        ui.separator();
+    }
+
     if summary.files.is_empty() {
         ui.label(
             RichText::new("Working tree limpa.")
@@ -567,19 +613,205 @@ fn render_git_file_row(
     action
 }
 
+pub enum TerminalUiAction {
+    Notice(String),
+    ExplainWithAi(String),
+}
+
+fn render_git_stash_section(
+    ui: &mut egui::Ui,
+    root: &Path,
+    git_state: &mut GitUiState,
+    palette: ThemePalette,
+    refresh_needed: &mut bool,
+) -> Option<GitUiAction> {
+    let mut action = None;
+    ui.label(
+        RichText::new("GIT STASH")
+            .small()
+            .strong()
+            .color(to_color(palette.text_muted)),
+    );
+    ui.horizontal(|ui| {
+        ui.add(
+            TextEdit::singleline(&mut git_state.stash_message)
+                .desired_width((ui.available_width() - 64.0).max(90.0))
+                .hint_text("Mensagem do stash..."),
+        );
+        if ui.small_button("+ Salvar").clicked() {
+            match stash_push(root, &git_state.stash_message) {
+                Ok(_) => {
+                    git_state.stash_message.clear();
+                    *refresh_needed = true;
+                    action = Some(GitUiAction::Notice("Alterações salvas no Stash.".to_owned()));
+                }
+                Err(err) => action = Some(GitUiAction::Notice(format!("Erro stash: {err}"))),
+            }
+        }
+    });
+    if git_state.stashes.is_empty() {
+        ui.label(
+            RichText::new("Nenhum stash salvo.")
+                .small()
+                .color(to_color(palette.text_muted)),
+        );
+    } else {
+        for entry in git_state.stashes.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&entry.reference)
+                        .monospace()
+                        .small()
+                        .color(to_color(palette.accent)),
+                );
+                ui.label(RichText::new(&entry.message).small());
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Apply").clicked() {
+                    match stash_apply(root, &entry.reference) {
+                        Ok(_) => {
+                            *refresh_needed = true;
+                            action = Some(GitUiAction::Notice("Stash aplicado.".to_owned()));
+                        }
+                        Err(e) => action = Some(GitUiAction::Notice(format!("Erro apply: {e}"))),
+                    }
+                }
+                if ui.small_button("Pop").clicked() {
+                    match stash_pop(root, &entry.reference) {
+                        Ok(_) => {
+                            *refresh_needed = true;
+                            action = Some(GitUiAction::Notice("Stash aplicado e removido.".to_owned()));
+                        }
+                        Err(e) => action = Some(GitUiAction::Notice(format!("Erro pop: {e}"))),
+                    }
+                }
+                if ui
+                    .small_button(RichText::new("Drop").small().color(to_color(palette.danger)))
+                    .clicked()
+                {
+                    match stash_drop(root, &entry.reference) {
+                        Ok(_) => {
+                            *refresh_needed = true;
+                            action = Some(GitUiAction::Notice("Stash removido.".to_owned()));
+                        }
+                        Err(e) => action = Some(GitUiAction::Notice(format!("Erro drop: {e}"))),
+                    }
+                }
+            });
+        }
+    }
+    action
+}
+
+fn render_commit_graph_section(
+    ui: &mut egui::Ui,
+    root: &Path,
+    rows: &[CommitGraphRow],
+    palette: ThemePalette,
+    refresh_needed: &mut bool,
+) -> Option<GitUiAction> {
+    let mut action = None;
+    ui.label(
+        RichText::new("GRAFO DE BRANCHES & COMMITS")
+            .small()
+            .strong()
+            .color(to_color(palette.text_muted)),
+    );
+    let lane_colors = [
+        to_color(palette.accent),
+        to_color(palette.success),
+        to_color(palette.accent_secondary),
+        to_color(palette.danger),
+        egui::Color32::from_rgb(186, 134, 245),
+        egui::Color32::from_rgb(90, 210, 215),
+    ];
+
+    ScrollArea::vertical()
+        .id_salt("creatingj_git_commit_graph")
+        .max_height(185.0)
+        .show(ui, |ui| {
+            for row in rows {
+                let color = lane_colors[row.lane % lane_colors.len()];
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(42.0, 20.0), egui::Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        let p = ui.painter();
+                        #[allow(clippy::cast_precision_loss)]
+                        let cx = rect.left() + 8.0 + (row.lane as f32) * 7.0;
+                        p.line_segment(
+                            [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
+                            Stroke::new(1.5, color.linear_multiply(0.55)),
+                        );
+                        p.circle_filled(egui::pos2(cx, rect.center().y), 3.6, color);
+                    }
+                    ui.label(
+                        RichText::new(&row.short_hash)
+                            .monospace()
+                            .small()
+                            .color(color),
+                    );
+                    for r in row.refs.iter().take(2) {
+                        Frame::new()
+                            .fill(color.linear_multiply(0.18))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(4, 0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(r).small().monospace().color(color));
+                            });
+                    }
+                    let resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&row.subject)
+                                    .small()
+                                    .color(to_color(palette.text_primary)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!(
+                            "{} · {}\n{}",
+                            row.author, row.relative_date, row.subject
+                        ));
+                    resp.context_menu(|ui| {
+                        if ui.button("Cherry-pick este commit").clicked() {
+                            match cherry_pick_commit(root, &row.hash) {
+                                Ok(_) => {
+                                    *refresh_needed = true;
+                                    action = Some(GitUiAction::Notice(format!(
+                                        "Cherry-pick de {} aplicado.",
+                                        row.short_hash
+                                    )));
+                                }
+                                Err(e) => {
+                                    action = Some(GitUiAction::Notice(format!(
+                                        "Erro cherry-pick: {e}"
+                                    )));
+                                }
+                            }
+                            ui.close();
+                        }
+                    });
+                });
+            }
+        });
+    action
+}
+
 pub fn render_terminal_tab(
     ui: &mut egui::Ui,
+    tab_id: u64,
     terminal: &TerminalSession,
     command_input: &mut String,
     workspace_root: Option<&Path>,
     palette: ThemePalette,
-) -> Option<String> {
-    let mut notice = None;
+) -> Option<TerminalUiAction> {
+    let mut action = None;
     let running = terminal.is_running();
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("[MANUAL]")
+            RichText::new("[TERM]")
                 .monospace()
                 .small()
                 .strong()
@@ -588,8 +820,8 @@ pub fn render_terminal_tab(
         let resp = ui.add_enabled(
             !running && workspace_root.is_some(),
             TextEdit::singleline(command_input)
-                .desired_width(340.0)
-                .hint_text("Comando manual no workspace (ex: cargo test, git status)..."),
+                .desired_width((ui.available_width() - 260.0).clamp(160.0, 380.0))
+                .hint_text("Comando no workspace (ex: cargo test, pytest, git status)..."),
         );
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
@@ -609,29 +841,53 @@ pub fn render_terminal_tab(
                         move || ctx.request_repaint(),
                     ) {
                         Ok(()) => command_input.clear(),
-                        Err(err) => notice = Some(format!("Erro terminal: {err}")),
+                        Err(err) => {
+                            action = Some(TerminalUiAction::Notice(format!("Erro terminal: {err}")));
+                        }
                     }
                 }
             }
         } else if ui.button("Cancelar").clicked() {
             terminal.cancel();
-            notice = Some("Comando cancelado pelo usuário.".to_owned());
+            action = Some(TerminalUiAction::Notice(
+                "Comando cancelado pelo usuário.".to_owned(),
+            ));
         }
 
         if ui.small_button("Limpar").clicked() {
             terminal.clear();
+        }
+        let snapshot_for_ai = terminal.lines_snapshot();
+        if !snapshot_for_ai.is_empty()
+            && ui
+                .small_button(
+                    RichText::new("Explicar com IA")
+                        .small()
+                        .color(to_color(palette.accent)),
+                )
+                .on_hover_text("Enviar a saída recente do terminal para a CreatingJ IA diagnosticar")
+                .clicked()
+        {
+            let tail: Vec<String> = snapshot_for_ai
+                .iter()
+                .rev()
+                .take(40)
+                .rev()
+                .map(|l| l.text.clone())
+                .collect();
+            action = Some(TerminalUiAction::ExplainWithAi(tail.join("\n")));
         }
     });
 
     ui.separator();
     let lines = terminal.lines_snapshot();
     ScrollArea::vertical()
-        .id_salt("creatingj_terminal_output")
+        .id_salt(("creatingj_terminal_output", tab_id))
         .stick_to_bottom(true)
         .show(ui, |ui| {
             if lines.is_empty() {
                 let hint = if workspace_root.is_some() {
-                    "Terminal isolado pronto (0% CPU em repouso até você executar um comando)."
+                    "Terminal pronto (0% CPU em repouso até você executar um comando)."
                 } else {
                     "Abra um workspace (Ctrl+O) para executar comandos no terminal integrado."
                 };
@@ -652,5 +908,5 @@ pub fn render_terminal_tab(
             }
         });
 
-    notice
+    action
 }

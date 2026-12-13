@@ -47,6 +47,12 @@ pub enum PaletteAction {
     SelectAllOccurrences,
     ToggleMinimap,
     ToggleInlineBlame,
+    ToggleZenMode,
+    FormatActiveFile,
+    OpenLocalHistory,
+    NewTerminalTab,
+    ToggleStickyScroll,
+    ToggleFormatOnSave,
     ToggleSplitView,
     ToggleMarkdownPreview,
     ToggleLineEnding,
@@ -106,6 +112,42 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Arquivo: Abrir Arquivo do Computador...",
         shortcut: "",
         action: || PaletteAction::PickFile,
+    },
+    PaletteCommand {
+        id: "view:toggle-zen",
+        label: "Visual: Alternar Zen Mode (Modo Foco)",
+        shortcut: "F11",
+        action: || PaletteAction::ToggleZenMode,
+    },
+    PaletteCommand {
+        id: "editor:format-file",
+        label: "Editor: Formatar Arquivo Atual (rustfmt / prettier / ruff / gofmt)",
+        shortcut: "Alt+Shift+F",
+        action: || PaletteAction::FormatActiveFile,
+    },
+    PaletteCommand {
+        id: "file:local-history",
+        label: "Arquivo: Histórico Local (Restaurar Versões Salvas)",
+        shortcut: "",
+        action: || PaletteAction::OpenLocalHistory,
+    },
+    PaletteCommand {
+        id: "terminal:new-tab",
+        label: "Terminal: Abrir Nova Aba de Terminal",
+        shortcut: "",
+        action: || PaletteAction::NewTerminalTab,
+    },
+    PaletteCommand {
+        id: "view:toggle-sticky-scroll",
+        label: "Visual: Alternar Sticky Scroll no Editor",
+        shortcut: "",
+        action: || PaletteAction::ToggleStickyScroll,
+    },
+    PaletteCommand {
+        id: "editor:toggle-format-on-save",
+        label: "Editor: Alternar Formatar ao Salvar",
+        shortcut: "",
+        action: || PaletteAction::ToggleFormatOnSave,
     },
     PaletteCommand {
         id: "file:new",
@@ -1129,6 +1171,11 @@ fn render_settings_modal(
             ui.horizontal(|ui| {
                 ui.checkbox(&mut settings.editor.show_minimap, "Mostrar Minimapa");
                 ui.checkbox(&mut settings.editor.show_inline_blame, "Git Blame inline");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.editor.sticky_scroll, "Sticky Scroll");
+                ui.checkbox(&mut settings.editor.auto_close_pairs, "Auto-fechar pares");
+                ui.checkbox(&mut settings.editor.format_on_save, "Formatar ao salvar");
             });
 
             if let Some(err) = &state.settings_error {

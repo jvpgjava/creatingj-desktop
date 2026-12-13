@@ -1,3 +1,7 @@
+use crate::editor_tools::{
+    ConflictChoice, detect_inline_test_on_line, detect_merge_conflicts, resolve_merge_conflict,
+};
+use crate::local_history::record_snapshot;
 use crate::to_color;
 use creatingj_git_client::{BlameLine, LineChangeKind, blame_file, file_line_changes};
 use creatingj_lsp_client::{Diagnostic, DiagnosticSeverity};
@@ -144,6 +148,7 @@ pub struct OpenTab {
     pub git_changes: HashMap<usize, LineChangeKind>,
     pub git_blame: HashMap<usize, BlameLine>,
     pub markdown_preview: bool,
+    pub top_visible_line: usize,
     highlight_cache: LineHighlightCache,
     outline_cache: OutlineCache,
 }
@@ -168,6 +173,7 @@ impl OpenTab {
             git_changes: HashMap::new(),
             git_blame: HashMap::new(),
             markdown_preview: false,
+            top_visible_line: 0,
             highlight_cache: LineHighlightCache::default(),
             outline_cache: OutlineCache::default(),
         }
@@ -307,6 +313,7 @@ impl OpenTab {
             return Ok(SaveOutcome::ExternalConflict);
         }
         self.editor.save().map_err(|e| e.to_string())?;
+        record_snapshot(&path, &self.editor.buffer().to_lf_string());
         self.disk_stamp = FileStamp::capture(&path).ok();
         self.external_conflict = false;
         Ok(SaveOutcome::Saved)
@@ -316,6 +323,7 @@ impl OpenTab {
         self.editor
             .save_as(path.to_path_buf())
             .map_err(|e| e.to_string())?;
+        record_snapshot(path, &self.editor.buffer().to_lf_string());
         self.disk_stamp = FileStamp::capture(path).ok();
         self.external_conflict = false;
         let first_line = self.editor.buffer().line_text_without_newline(0);
@@ -769,7 +777,7 @@ pub fn handle_editor_events(
         match event {
             Event::Text(text) => {
                 if !text.chars().all(char::is_control) {
-                    insert_with_smart_pairs(&mut tab.editor, &text);
+                    tab.editor.insert_text_smart(&text, cfg.auto_close_pairs);
                 }
             }
             Event::Paste(text) => tab.editor.insert_text(&text),
@@ -886,7 +894,7 @@ pub fn handle_editor_events(
                     Key::Tab if modifiers.shift => tab.editor.outdent_current_line(cfg.tab_size),
                     Key::Tab => tab.editor.insert_tab(cfg.tab_size, cfg.insert_spaces),
                     Key::Backspace if cmd => tab.editor.delete_word_backward(),
-                    Key::Backspace => tab.editor.backspace(),
+                    Key::Backspace => tab.editor.backspace_smart(cfg.auto_close_pairs),
                     Key::Delete => tab.editor.delete_forward(),
                     Key::ArrowLeft if cmd => tab.editor.move_word_left(modifiers.shift),
                     Key::ArrowRight if cmd => tab.editor.move_word_right(modifiers.shift),
@@ -918,22 +926,163 @@ pub fn handle_editor_events(
     (notice, request_save_as)
 }
 
-fn insert_with_smart_pairs(editor: &mut TextEditor, text: &str) {
-    if editor.selection().is_empty() {
-        let pair = match text {
-            "(" => Some("()"),
-            "[" => Some("[]"),
-            "{" => Some("{}"),
-            "\"" => Some("\"\""),
-            _ => None,
-        };
-        if let Some(both) = pair {
-            editor.insert_text(both);
-            editor.move_left(false);
-            return;
-        }
+/// VS Code / Zed-style Sticky Scroll header bar showing enclosing function/class.
+pub fn render_sticky_scroll_bar(
+    ui: &mut egui::Ui,
+    tab: &mut OpenTab,
+    palette: ThemePalette,
+) -> Option<usize> {
+    let top_line = tab.top_visible_line;
+    if top_line == 0 {
+        return None;
     }
-    editor.insert_text(text);
+    let enclosing = tab
+        .outline_symbols()
+        .iter()
+        .rev()
+        .find(|s| s.line < top_line)
+        .cloned()?;
+    let mut jump = None;
+    Frame::new()
+        .fill(to_color(palette.bg_panel).linear_multiply(0.92))
+        .stroke(Stroke::new(0.5, to_color(palette.border)))
+        .inner_margin(Margin::symmetric(12, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(enclosing.kind.badge())
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(to_color(enclosing.kind.color())),
+                );
+                let decl = tab
+                    .editor
+                    .buffer()
+                    .line_text_without_newline(enclosing.line);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(decl.trim())
+                                .monospace()
+                                .small()
+                                .color(to_color(palette.text_primary)),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text(format!("Ir para linha {}", enclosing.line + 1))
+                    .clicked()
+                {
+                    jump = Some(enclosing.line);
+                }
+            });
+        });
+    jump
+}
+
+/// Visual Git Merge Conflict Resolver bar (VS Code / `IntelliJ` inline resolution).
+pub fn render_merge_conflict_bar(
+    ui: &mut egui::Ui,
+    tab: &mut OpenTab,
+    palette: ThemePalette,
+) -> Option<String> {
+    let conflicts = detect_merge_conflicts(&tab.editor);
+    let first = conflicts.first()?;
+    let mut notice = None;
+
+    Frame::new()
+        .fill(to_color(palette.danger).linear_multiply(0.14))
+        .stroke(Stroke::new(1.0, to_color(palette.danger).linear_multiply(0.6)))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Conflito Git ({} restante{}) — L{}: {} vs {}",
+                        conflicts.len(),
+                        if conflicts.len() == 1 { "" } else { "s" },
+                        first.start_line + 1,
+                        if first.current_label.is_empty() {
+                            "HEAD"
+                        } else {
+                            &first.current_label
+                        },
+                        if first.incoming_label.is_empty() {
+                            "Incoming"
+                        } else {
+                            &first.incoming_label
+                        }
+                    ))
+                    .small()
+                    .strong()
+                    .color(to_color(palette.danger)),
+                );
+                if ui.small_button("Aceitar Atual").clicked()
+                    && resolve_merge_conflict(&mut tab.editor, first, ConflictChoice::Current)
+                {
+                    notice = Some("Conflito resolvido mantendo versão atual.".to_owned());
+                }
+                if ui.small_button("Aceitar Recebida").clicked()
+                    && resolve_merge_conflict(&mut tab.editor, first, ConflictChoice::Incoming)
+                {
+                    notice = Some("Conflito resolvido com versão recebida.".to_owned());
+                }
+                if ui.small_button("Aceitar Ambas").clicked()
+                    && resolve_merge_conflict(&mut tab.editor, first, ConflictChoice::Both)
+                {
+                    notice = Some("Conflito resolvido mantendo ambas as versões.".to_owned());
+                }
+            });
+        });
+
+    notice
+}
+
+/// Inline Test Runner bar (`IntelliJ` / VS Code style) when cursor or top lines contain a test.
+pub fn render_inline_test_bar(
+    ui: &mut egui::Ui,
+    tab: &OpenTab,
+    palette: ThemePalette,
+) -> Option<String> {
+    let cursor_line = tab.editor.cursor_point().line;
+    let file_path = tab.editor.file_path();
+    let check_lines = [
+        cursor_line,
+        cursor_line.saturating_sub(1),
+        tab.top_visible_line,
+    ];
+    let target = check_lines
+        .into_iter()
+        .find_map(|ln| detect_inline_test_on_line(&tab.editor, ln, tab.language, file_path))?;
+
+    let mut run_cmd = None;
+    Frame::new()
+        .fill(to_color(palette.success).linear_multiply(0.11))
+        .stroke(Stroke::new(0.5, to_color(palette.success).linear_multiply(0.45)))
+        .inner_margin(Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Teste detectado (L{}): {}", target.line + 1, target.test_name))
+                        .small()
+                        .monospace()
+                        .color(to_color(palette.success)),
+                );
+                if ui
+                    .small_button(
+                        RichText::new("Rodar Teste")
+                            .small()
+                            .strong()
+                            .color(to_color(palette.success)),
+                    )
+                    .on_hover_text(&target.command)
+                    .clicked()
+                {
+                    run_cmd = Some(target.command);
+                }
+            });
+        });
+    run_cmd
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -995,6 +1144,7 @@ pub fn paint_virtualized_rows(
                 .id_salt(("creatingj_editor_scroll", pane_id, active_idx))
                 .auto_shrink([false, false])
                 .show_rows(ui, row_height, total_lines, |ui, row_range| {
+                    tab.top_visible_line = row_range.start;
                     let count = row_range.end.saturating_sub(row_range.start);
                     let visible = tab.editor.viewport_lines(row_range.start, count);
                     let avail_width = ui.available_width().max(380.0);

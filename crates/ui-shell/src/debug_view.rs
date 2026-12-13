@@ -77,6 +77,7 @@ pub enum DebugUiAction {
     JumpToBreakpoint { path: PathBuf, line: usize },
     RemoveBreakpoint { path: PathBuf, line: usize },
     ClearAllBreakpoints,
+    ExplainWithAi(String),
     Notice(String),
 }
 
@@ -499,6 +500,26 @@ pub fn render_debug_tab(
         }
         if ui.small_button("Limpar Console").clicked() {
             state.clear_output();
+        }
+        let dbg_lines = state.snapshot_lines();
+        if !dbg_lines.is_empty()
+            && ui
+                .small_button(
+                    RichText::new("Explicar com IA")
+                        .small()
+                        .color(to_color(palette.accent)),
+                )
+                .on_hover_text("Enviar logs do Debug para a CreatingJ IA")
+                .clicked()
+        {
+            let tail: Vec<String> = dbg_lines
+                .iter()
+                .rev()
+                .take(40)
+                .rev()
+                .map(|l| l.text.clone())
+                .collect();
+            action = Some(DebugUiAction::ExplainWithAi(tail.join("\n")));
         }
     });
 

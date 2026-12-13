@@ -772,6 +772,166 @@ pub fn unstage_file(root: &Path, relative_path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashEntry {
+    pub reference: String,
+    pub message: String,
+    pub relative_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitGraphRow {
+    pub hash: String,
+    pub short_hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
+    pub author: String,
+    pub relative_date: String,
+    pub subject: String,
+    pub lane: usize,
+}
+
+pub fn list_stashes(root: &Path) -> Vec<StashEntry> {
+    let Ok(out) = run_git(root, &["stash", "list", "--format=%gd\t%cr\t%gs"]) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let reference = parts.next()?.trim().to_owned();
+            let relative_date = parts.next()?.trim().to_owned();
+            let message = parts.next()?.trim().to_owned();
+            if reference.is_empty() {
+                None
+            } else {
+                Some(StashEntry {
+                    reference,
+                    message,
+                    relative_date,
+                })
+            }
+        })
+        .collect()
+}
+
+pub fn stash_push(root: &Path, message: &str) -> Result<String, GitError> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        run_git(root, &["stash", "push", "-u"])
+    } else {
+        run_git(root, &["stash", "push", "-u", "-m", trimmed])
+    }
+}
+
+pub fn stash_apply(root: &Path, stash_ref: &str) -> Result<String, GitError> {
+    validate_stash_ref(stash_ref)?;
+    run_git(root, &["stash", "apply", stash_ref])
+}
+
+pub fn stash_pop(root: &Path, stash_ref: &str) -> Result<String, GitError> {
+    validate_stash_ref(stash_ref)?;
+    run_git(root, &["stash", "pop", stash_ref])
+}
+
+pub fn stash_drop(root: &Path, stash_ref: &str) -> Result<String, GitError> {
+    validate_stash_ref(stash_ref)?;
+    run_git(root, &["stash", "drop", stash_ref])
+}
+
+fn validate_stash_ref(stash_ref: &str) -> Result<(), GitError> {
+    if !stash_ref.starts_with("stash@{") || !stash_ref.ends_with('}') {
+        return Err(GitError::InvalidPath(format!(
+            "Referência de stash inválida: {stash_ref}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn cherry_pick_commit(root: &Path, commit_hash: &str) -> Result<String, GitError> {
+    let clean = commit_hash.trim();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(GitError::InvalidPath(format!("Hash inválido: {clean}")));
+    }
+    run_git(root, &["cherry-pick", clean])
+}
+
+pub fn load_commit_graph(root: &Path, limit: usize) -> Vec<CommitGraphRow> {
+    let limit_arg = format!("-n{}", limit.clamp(5, 80));
+    let Ok(out) = run_git(
+        root,
+        &[
+            "log",
+            "--all",
+            "--topo-order",
+            &limit_arg,
+            "--format=%H\t%h\t%P\t%D\t%an\t%cr\t%s",
+        ],
+    ) else {
+        return Vec::new();
+    };
+
+    let mut active_lanes: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let cols: Vec<&str> = line.splitn(7, '\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let hash = cols[0].trim().to_owned();
+        let short_hash = cols[1].trim().to_owned();
+        let parents: Vec<String> = cols[2]
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        let refs: Vec<String> = cols[3]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("HEAD -> ").unwrap_or(s).to_owned())
+            .collect();
+        let author = cols[4].trim().to_owned();
+        let relative_date = cols[5].trim().to_owned();
+        let subject = cols[6].trim().to_owned();
+
+        let lane = if let Some(pos) = active_lanes.iter().position(|h| h == &hash) {
+            if let Some(first_parent) = parents.first() {
+                first_parent.clone_into(&mut active_lanes[pos]);
+            } else {
+                active_lanes.remove(pos);
+            }
+            for extra_parent in parents.iter().skip(1) {
+                if !active_lanes.contains(extra_parent) {
+                    active_lanes.push(extra_parent.clone());
+                }
+            }
+            pos
+        } else {
+            let lane_idx = active_lanes.len();
+            if let Some(first_parent) = parents.first() {
+                active_lanes.push(first_parent.clone());
+            }
+            for extra_parent in parents.iter().skip(1) {
+                if !active_lanes.contains(extra_parent) {
+                    active_lanes.push(extra_parent.clone());
+                }
+            }
+            lane_idx
+        };
+
+        rows.push(CommitGraphRow {
+            hash,
+            short_hash,
+            parents,
+            refs,
+            author,
+            relative_date,
+            subject,
+            lane: lane.min(5),
+        });
+    }
+    rows
+}
+
 fn validate_repo_rel_path(root: &Path, relative_path: &Path) -> Result<(), GitError> {
     if relative_path.is_absolute() {
         return Err(GitError::InvalidPath(relative_path.display().to_string()));
@@ -914,6 +1074,18 @@ mod tests {
         let rows = side_by_side_file_diff(&root, Path::new("app.rs"), "HEAD").expect("sbs diff");
         assert!(rows.iter().any(|r| r.kind == DiffSideKind::Changed));
         assert!(rows.iter().any(|r| r.kind == DiffSideKind::Added));
+
+        // Stash push + list + pop + commit graph
+        let _ = stash_push(&root, "wip-test").expect("stash push");
+        let stashes = list_stashes(&root);
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].message.contains("wip-test"));
+        let _ = stash_pop(&root, &stashes[0].reference).expect("stash pop");
+        assert_eq!(list_stashes(&root).len(), 0);
+
+        let graph = load_commit_graph(&root, 10);
+        assert_eq!(graph.len(), 1);
+        assert_eq!(graph[0].subject, "initial app");
 
         let _ = fs::remove_dir_all(&root);
     }

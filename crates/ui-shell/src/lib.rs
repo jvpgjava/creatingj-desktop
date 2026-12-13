@@ -2,9 +2,11 @@ mod agent_panel_view;
 mod ai_panel_view;
 mod debug_view;
 mod design_system;
+mod editor_tools;
 mod editor_view;
 mod git_terminal_view;
 mod inline_ai_view;
+mod local_history;
 mod memories_view;
 mod palette_view;
 mod sidebar_view;
@@ -13,7 +15,8 @@ mod tasks_view;
 use agent_panel_view::{
     AgentAndTasksState, AgentUiAction, RightPanelTab, render_agent_tab, render_remote_tasks_tab,
 };
-use ai_panel_view::{AiPanelState, render_ai_sidebar};
+use ai_panel_view::{AiPanelState, build_editor_context_preview, render_ai_sidebar};
+use creatingj_ai_client::redact::redact_secrets;
 use creatingj_lsp_client::{
     Diagnostic, DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
 };
@@ -34,22 +37,26 @@ use design_system::{
     ds_kbd_chip, ds_panel_tab, ds_project_switcher, ds_rail_button, ds_run_pill_button,
     ds_small_icon_button, ds_status_dot, install_system_fonts,
 };
+use editor_tools::format_file_on_demand;
 use editor_view::{
     BreadcrumbAction, BufferFindState, OpenTab, SaveOutcome, handle_editor_events,
     paint_virtualized_rows, render_breadcrumb_bar, render_buffer_find_bar, render_conflict_banner,
-    render_markdown_preview,
+    render_inline_test_bar, render_markdown_preview, render_merge_conflict_bar,
+    render_sticky_scroll_bar,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, RichText,
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use git_terminal_view::{
-    GitUiAction, GitUiState, render_colored_diff, render_git_tab, render_terminal_tab,
+    GitUiAction, GitUiState, TerminalUiAction, render_colored_diff, render_git_tab,
+    render_terminal_tab,
 };
 use inline_ai_view::{
     InlineAiAction, InlineAiState, LspPopupState, SideBySideDiffState, render_inline_ai_bar,
     render_lsp_popup, render_side_by_side_diff,
 };
+use local_history::{LocalHistoryModalState, render_local_history_modal};
 use memories_view::{MemoriesPanelState, render_memories_tab};
 use palette_view::{ModalKind, PaletteAction, PaletteState, TabEntry, render_active_modal};
 use sidebar_view::{
@@ -110,6 +117,13 @@ pub fn build_window_icon() -> Option<egui::IconData> {
     })
 }
 
+struct TerminalTab {
+    id: u64,
+    title: String,
+    session: TerminalSession,
+    input: String,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct StudioShellApp {
     settings: StudioSettings,
@@ -131,10 +145,14 @@ pub struct StudioShellApp {
     sbs_diff: Option<SideBySideDiffState>,
     lsp_popup: LspPopupState,
     lsp_doc_version: i64,
+    local_history: LocalHistoryModalState,
+    zen_mode: bool,
+    pre_zen_docks: (bool, bool, bool),
     right_tab: RightPanelTab,
     git_state: GitUiState,
-    terminal: TerminalSession,
-    terminal_input: String,
+    terminals: Vec<TerminalTab>,
+    active_terminal: usize,
+    next_terminal_id: u64,
     output_text: String,
     lsp_client: Option<LspClient>,
     lsp_label: Option<String>,
@@ -171,10 +189,19 @@ impl StudioShellApp {
             sbs_diff: None,
             lsp_popup: LspPopupState::default(),
             lsp_doc_version: 1,
+            local_history: LocalHistoryModalState::default(),
+            zen_mode: false,
+            pre_zen_docks: (true, true, true),
             right_tab: RightPanelTab::Chat,
             git_state: GitUiState::default(),
-            terminal: TerminalSession::new(),
-            terminal_input: String::new(),
+            terminals: vec![TerminalTab {
+                id: 1,
+                title: "Terminal 1".to_owned(),
+                session: TerminalSession::new(),
+                input: String::new(),
+            }],
+            active_terminal: 0,
+            next_terminal_id: 2,
             output_text: String::new(),
             lsp_client: None,
             lsp_label: None,
@@ -252,7 +279,9 @@ impl StudioShellApp {
 
     pub fn open_workspace(&mut self, root: PathBuf) {
         self.stop_lsp();
-        self.terminal.cancel();
+        for term in &self.terminals {
+            term.session.cancel();
+        }
         self.palette_state.invalidate_file_cache();
         match LazyFileTree::open(root) {
             Ok(tree) => {
@@ -556,6 +585,108 @@ impl StudioShellApp {
         self.status_notice = Some("Novo buffer Rust aberto.".to_owned());
     }
 
+    fn add_terminal_tab(&mut self) {
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        self.terminals.push(TerminalTab {
+            id,
+            title: format!("Terminal {id}"),
+            session: TerminalSession::new(),
+            input: String::new(),
+        });
+        self.active_terminal = self.terminals.len() - 1;
+        self.settings.show_bottom_panel = true;
+        self.bottom_tab = BottomTab::Terminal;
+    }
+
+    fn close_terminal_tab(&mut self, idx: usize) {
+        if self.terminals.len() <= 1 || idx >= self.terminals.len() {
+            return;
+        }
+        self.terminals[idx].session.cancel();
+        self.terminals.remove(idx);
+        if self.active_terminal >= self.terminals.len() {
+            self.active_terminal = self.terminals.len() - 1;
+        }
+    }
+
+    fn toggle_zen_mode(&mut self) {
+        if self.zen_mode {
+            self.zen_mode = false;
+            self.settings.show_sidebar = self.pre_zen_docks.0;
+            self.settings.show_bottom_panel = self.pre_zen_docks.1;
+            self.settings.show_ai_panel = self.pre_zen_docks.2;
+            self.status_notice = Some("Modo Foco (Zen) desativado.".to_owned());
+        } else {
+            self.pre_zen_docks = (
+                self.settings.show_sidebar,
+                self.settings.show_bottom_panel,
+                self.settings.show_ai_panel,
+            );
+            self.zen_mode = true;
+            self.settings.show_sidebar = false;
+            self.settings.show_bottom_panel = false;
+            self.settings.show_ai_panel = false;
+            self.status_notice = Some("Modo Foco (Zen) ativado — pressione F11 para sair.".to_owned());
+        }
+    }
+
+    fn format_active_file(&mut self) {
+        let ws_root = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf());
+        let Some(idx) = self.active_tab else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        let Some(path) = tab.editor.file_path().map(Path::to_path_buf) else {
+            self.status_notice = Some("Salve o arquivo antes de formatar.".to_owned());
+            return;
+        };
+        if tab.editor.is_dirty() && tab.try_save_checked(false).is_err() {
+            return;
+        }
+        match format_file_on_demand(&path, tab.language, ws_root.as_deref()) {
+            Ok(msg) => {
+                let _ = tab.reload_from_disk();
+                if let Some(root) = ws_root.as_deref() {
+                    tab.refresh_git_meta(Some(root));
+                }
+                self.status_notice = Some(msg);
+            }
+            Err(err) => {
+                self.status_notice = Some(err);
+            }
+        }
+    }
+
+    fn ask_ai_to_explain_error(&mut self, error_text: &str, ctx: egui::Context) {
+        let safe_err = redact_secrets(error_text);
+        let prompt = format!(
+            "Analise o erro abaixo, explique a causa raiz em português do Brasil e proponha a correção exata:\n\n```\n{safe_err}\n```"
+        );
+        self.settings.show_ai_panel = true;
+        self.right_tab = RightPanelTab::Chat;
+        if self.ai_state.user.is_some() {
+            let active_tab = self.active_tab.and_then(|i| self.tabs.get(i));
+            let context_payload = build_editor_context_preview(
+                active_tab,
+                self.settings.platform.max_context_bytes,
+            )
+            .ok()
+            .flatten()
+            .map(|p| p.payload);
+            self.ai_state.prompt_input = prompt;
+            self.ai_state
+                .trigger_send(&self.settings.platform, context_payload, ctx);
+            self.status_notice = Some("Erro enviado para a CreatingJ IA.".to_owned());
+        } else {
+            self.ai_state.prompt_input = prompt;
+            self.status_notice =
+                Some("Entre na sua conta CreatingJ no painel à direita para diagnosticar o erro.".to_owned());
+        }
+    }
+
     fn run_workspace_task(&mut self, command: &str, ctx: egui::Context) {
         let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) else {
             self.status_notice = Some("Abra um workspace antes de executar uma tarefa.".to_owned());
@@ -563,14 +694,15 @@ impl StudioShellApp {
         };
         self.settings.show_bottom_panel = true;
         self.bottom_tab = BottomTab::Terminal;
-        match self.terminal.run_command(
+        let idx = self.active_terminal.min(self.terminals.len().saturating_sub(1));
+        match self.terminals[idx].session.run_command(
             &root,
             &root,
             command,
             creatingj_terminal::TerminalOrigin::UserManual,
             move || ctx.request_repaint(),
         ) {
-            Ok(()) => self.status_notice = Some(format!("Executando tarefa: {command}")),
+            Ok(()) => self.status_notice = Some(format!("Executando: {command}")),
             Err(err) => self.status_notice = Some(format!("Erro ao executar tarefa: {err}")),
         }
     }
@@ -742,6 +874,12 @@ impl StudioShellApp {
             if cmd && !shift && i.key_pressed(egui::Key::I) {
                 action = Some(PaletteAction::LspHover);
             }
+            if i.key_pressed(egui::Key::F11) {
+                action = Some(PaletteAction::ToggleZenMode);
+            }
+            if i.modifiers.alt && shift && i.key_pressed(egui::Key::F) {
+                action = Some(PaletteAction::FormatActiveFile);
+            }
             if i.key_pressed(egui::Key::F12) {
                 action = Some(PaletteAction::LspGotoDefinition);
             }
@@ -864,6 +1002,9 @@ impl StudioShellApp {
                     }
                 }
                 if saved_ok {
+                    if self.settings.editor.format_on_save {
+                        self.format_active_file();
+                    }
                     if let Some(ws) = &self.workspace_tree {
                         self.git_state.refresh(ws.root());
                     }
@@ -1102,6 +1243,38 @@ impl StudioShellApp {
                     "Git Blame inline desativado.".to_owned()
                 });
             }
+            PaletteAction::ToggleZenMode => self.toggle_zen_mode(),
+            PaletteAction::FormatActiveFile => self.format_active_file(),
+            PaletteAction::OpenLocalHistory => {
+                if let Some(path) = self
+                    .active_tab
+                    .and_then(|i| self.tabs.get(i))
+                    .and_then(|t| t.editor.file_path())
+                    .map(Path::to_path_buf)
+                {
+                    self.local_history.open_for_file(&path);
+                } else {
+                    self.status_notice =
+                        Some("Abra um arquivo salvo para ver o Histórico Local.".to_owned());
+                }
+            }
+            PaletteAction::NewTerminalTab => self.add_terminal_tab(),
+            PaletteAction::ToggleStickyScroll => {
+                self.settings.editor.sticky_scroll = !self.settings.editor.sticky_scroll;
+                self.status_notice = Some(if self.settings.editor.sticky_scroll {
+                    "Sticky Scroll ativado.".to_owned()
+                } else {
+                    "Sticky Scroll desativado.".to_owned()
+                });
+            }
+            PaletteAction::ToggleFormatOnSave => {
+                self.settings.editor.format_on_save = !self.settings.editor.format_on_save;
+                self.status_notice = Some(if self.settings.editor.format_on_save {
+                    "Formatar ao salvar ativado.".to_owned()
+                } else {
+                    "Formatar ao salvar desativado.".to_owned()
+                });
+            }
         }
     }
 
@@ -1289,6 +1462,18 @@ impl StudioShellApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
+                        if self.zen_mode
+                            && ui
+                                .small_button(
+                                    RichText::new("Sair Zen (F11)")
+                                        .small()
+                                        .color(to_color(palette.accent)),
+                                )
+                                .clicked()
+                        {
+                            self.toggle_zen_mode();
+                        }
+
                         if ui
                             .add(
                                 egui::Button::new(
@@ -1380,6 +1565,9 @@ impl StudioShellApp {
 
     #[allow(clippy::too_many_lines)]
     fn render_tool_rail(&mut self, ui: &mut egui::Ui) {
+        if self.zen_mode {
+            return;
+        }
         let palette = self.settings.theme.palette();
         egui::Panel::left("creatingj_tool_rail")
             .exact_size(44.0)
@@ -1971,7 +2159,8 @@ impl StudioShellApp {
             let ctx = ui.ctx().clone();
             self.settings.show_bottom_panel = true;
             self.bottom_tab = BottomTab::Terminal;
-            if let Err(err) = self.terminal.run_command(
+            let idx = self.active_terminal.min(self.terminals.len().saturating_sub(1));
+            if let Err(err) = self.terminals[idx].session.run_command(
                 &root,
                 &root,
                 &cmd,
@@ -1983,6 +2172,7 @@ impl StudioShellApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_bottom_panel(&mut self, ui: &mut egui::Ui) {
         if !self.settings.show_bottom_panel {
             return;
@@ -2019,17 +2209,58 @@ impl StudioShellApp {
                         }
                     });
                     ui.separator();
+                    let mut explain_ai_text: Option<String> = None;
+                    let mut add_term = false;
+                    let mut close_term: Option<usize> = None;
                     match self.bottom_tab {
                         BottomTab::Terminal => {
+                            ui.horizontal(|ui| {
+                                for (i, term) in self.terminals.iter().enumerate() {
+                                    let active = i == self.active_terminal;
+                                    if ui
+                                        .selectable_label(
+                                            active,
+                                            RichText::new(&term.title).small().monospace(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.active_terminal = i;
+                                    }
+                                    if self.terminals.len() > 1
+                                        && ui.small_button("x").on_hover_text("Fechar aba").clicked()
+                                    {
+                                        close_term = Some(i);
+                                    }
+                                }
+                                if ui
+                                    .small_button("+")
+                                    .on_hover_text("Abrir nova aba de terminal")
+                                    .clicked()
+                                {
+                                    add_term = true;
+                                }
+                            });
                             let root = self.workspace_tree.as_ref().map(LazyFileTree::root);
-                            if let Some(msg) = render_terminal_tab(
+                            let idx = self
+                                .active_terminal
+                                .min(self.terminals.len().saturating_sub(1));
+                            let term = &mut self.terminals[idx];
+                            if let Some(term_act) = render_terminal_tab(
                                 ui,
-                                &self.terminal,
-                                &mut self.terminal_input,
+                                term.id,
+                                &term.session,
+                                &mut term.input,
                                 root,
                                 palette,
                             ) {
-                                self.status_notice = Some(msg);
+                                match term_act {
+                                    TerminalUiAction::Notice(msg) => {
+                                        self.status_notice = Some(msg);
+                                    }
+                                    TerminalUiAction::ExplainWithAi(text) => {
+                                        explain_ai_text = Some(text);
+                                    }
+                                }
                             }
                         }
                         BottomTab::Debug => {
@@ -2056,12 +2287,24 @@ impl StudioShellApp {
                                             tab.breakpoints.clear();
                                         }
                                     }
+                                    DebugUiAction::ExplainWithAi(text) => {
+                                        explain_ai_text = Some(text);
+                                    }
                                     DebugUiAction::Notice(msg) => self.status_notice = Some(msg),
                                 }
                             }
                         }
                         BottomTab::Problems => self.render_problems_tab(ui, palette),
                         BottomTab::Output => render_colored_diff(ui, &self.output_text, palette),
+                    }
+                    if add_term {
+                        self.add_terminal_tab();
+                    }
+                    if let Some(idx) = close_term {
+                        self.close_terminal_tab(idx);
+                    }
+                    if let Some(err_txt) = explain_ai_text {
+                        self.ask_ai_to_explain_error(&err_txt, ui.ctx().clone());
                     }
                 });
             });
@@ -2073,6 +2316,7 @@ impl StudioShellApp {
         palette: creatingj_settings::ThemePalette,
     ) {
         let mut jump_target: Option<(PathBuf, usize, usize)> = None;
+        let mut fix_with_ai: Option<String> = None;
         let mut want_start = false;
         let mut want_stop = false;
 
@@ -2130,13 +2374,25 @@ impl StudioShellApp {
                                 d.character + 1,
                                 d.message
                             );
-                            if ui
-                                .selectable_label(false, RichText::new(label).small().color(color))
-                                .clicked()
-                                && let Some(path) = file_uri_to_path(&d.uri)
-                            {
-                                jump_target = Some((path, d.line, d.character));
-                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(false, RichText::new(&label).small().color(color))
+                                    .clicked()
+                                    && let Some(path) = file_uri_to_path(&d.uri)
+                                {
+                                    jump_target = Some((path, d.line, d.character));
+                                }
+                                if ui
+                                    .small_button(
+                                        RichText::new("Corrigir com IA")
+                                            .small()
+                                            .color(to_color(palette.accent)),
+                                    )
+                                    .clicked()
+                                {
+                                    fix_with_ai = Some(format!("{} ({})", label, d.uri));
+                                }
+                            });
                         }
                     });
             }
@@ -2144,6 +2400,9 @@ impl StudioShellApp {
 
         if let Some((path, line, col)) = jump_target {
             self.open_file_at(path, Some(line), Some(col));
+        }
+        if let Some(err_msg) = fix_with_ai {
+            self.ask_ai_to_explain_error(&err_msg, ui.ctx().clone());
         }
     }
 
@@ -2353,8 +2612,28 @@ impl StudioShellApp {
         if let Some(msg) = render_conflict_banner(ui, tab, palette) {
             self.status_notice = Some(msg);
         }
+        if is_primary
+            && let Some(msg) = render_merge_conflict_bar(ui, tab, palette)
+        {
+            self.status_notice = Some(msg);
+        }
+        let inline_test_cmd = if is_primary {
+            render_inline_test_bar(ui, tab, palette)
+        } else {
+            None
+        };
+        if self.settings.editor.sticky_scroll
+            && let Some(jump_line) = render_sticky_scroll_bar(ui, tab, palette)
+        {
+            tab.editor
+                .set_cursor_point(Point { line: jump_line, col: 0 }, false);
+        }
         let mut request_save_as = false;
-        if is_primary && self.palette_state.kind == ModalKind::None && !self.inline_ai.open {
+        if is_primary
+            && self.palette_state.kind == ModalKind::None
+            && !self.inline_ai.open
+            && !self.local_history.open
+        {
             let (msg, save_as) = handle_editor_events(ui, tab, &self.settings.editor);
             if let Some(m) = msg {
                 self.status_notice = Some(m);
@@ -2382,6 +2661,9 @@ impl StudioShellApp {
             &self.settings.editor,
             palette,
         );
+        if let Some(cmd) = inline_test_cmd {
+            self.run_workspace_task(&cmd, ui.ctx().clone());
+        }
         (crumb_action, request_save_as)
     }
 
@@ -2727,6 +3009,16 @@ impl eframe::App for StudioShellApp {
             && let Some(tab) = self.tabs.get_mut(idx)
         {
             tab.editor.insert_text(&insert_txt);
+        }
+
+        if let Some(restored_text) = render_local_history_modal(&ctx, &mut self.local_history, palette)
+            && let Some(idx) = self.active_tab
+            && let Some(tab) = self.tabs.get_mut(idx)
+        {
+            tab.editor.select_all();
+            tab.editor.insert_text(&restored_text);
+            self.status_notice =
+                Some("Versão restaurada do Histórico Local (Ctrl+Z desfaz / Ctrl+S salva).".to_owned());
         }
 
         self.frame_tracker.record(start.elapsed());
