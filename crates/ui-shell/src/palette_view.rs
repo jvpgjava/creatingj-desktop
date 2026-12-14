@@ -91,6 +91,7 @@ pub enum PaletteAction {
     FocusArchMap,
     FocusUpdater,
     TriggerAiCodeReview,
+    TriggerEduOnboardingGuide,
 }
 
 #[derive(Default)]
@@ -236,9 +237,15 @@ const COMMANDS: &[PaletteCommand] = &[
     },
     PaletteCommand {
         id: "ai:code-review-diff",
-        label: "IA: Code Review Pré-Commit do Diff contra Branch de Origem",
+        label: "IA: Revisar Diff / PR (Constituição + Clean Code + Auto-Fix)",
         shortcut: "",
         action: || PaletteAction::TriggerAiCodeReview,
+    },
+    PaletteCommand {
+        id: "ai:edu-onboarding-guide",
+        label: "Modo EDU: Gerar Guia Interativo de Onboarding do Projeto",
+        shortcut: "",
+        action: || PaletteAction::TriggerEduOnboardingGuide,
     },
     PaletteCommand {
         id: "file:new",

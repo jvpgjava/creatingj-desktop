@@ -3,7 +3,9 @@ pub mod browser_e2e;
 pub mod code_quality;
 pub mod database;
 pub mod devtools;
+pub mod diff_reviewer;
 pub mod docker_ports;
+pub mod docs_export;
 pub mod evidence;
 pub mod log_analyzer;
 pub mod os_automation;
@@ -13,6 +15,15 @@ pub mod route_discovery;
 pub mod updater;
 
 pub use arch_map::{ArchEdge, ArchNode, ArchitectureMap, analyze_workspace_architecture};
+pub use diff_reviewer::{
+    DiffReviewFinding, DiffReviewReport, ReviewSeverity, apply_finding_fix,
+    build_structured_diff_review_prompt, parse_diff_review_response, resolve_finding_path,
+};
+pub use docs_export::{
+    AdrDocument, OnboardingSnapshot, build_adr_from_turn, build_edu_onboarding_prompt,
+    collect_onboarding_snapshot, generate_markdown_pdf, next_adr_number, render_adr_markdown,
+    save_adr_markdown, save_adr_pdf, save_onboarding_markdown, save_onboarding_pdf,
+};
 pub use browser_e2e::{
     BrowserE2eReport, BrowserE2eStep, BrowserStepKind, BrowserStepTrace, build_ai_e2e_debug_prompt,
     build_locator_resolver_js, detect_installed_browser, run_browser_e2e_suite,

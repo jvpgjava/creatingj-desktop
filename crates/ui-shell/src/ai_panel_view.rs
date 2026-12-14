@@ -10,9 +10,15 @@ use creatingj_ai_client::storage::{CredentialStore, OsKeyringStore, StoredSessio
 use creatingj_ai_client::{
     CreatingJApiClient, login_via_password, login_via_pkce, restore_or_refresh_session,
 };
+use creatingj_dev_suite::{
+    build_adr_from_turn, build_edu_onboarding_prompt, collect_onboarding_snapshot,
+    next_adr_number, open_path_in_os, save_adr_markdown, save_adr_pdf, save_onboarding_markdown,
+    save_onboarding_pdf,
+};
 use creatingj_settings::{PlatformSettings, ThemePalette};
 use creatingj_workspace::is_sensitive_relative_path;
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -148,6 +154,11 @@ enum AiWorkerEvent {
 pub struct EditorContextPreview {
     pub label: String,
     pub payload: String,
+}
+
+pub enum AiPanelAction {
+    OpenGeneratedFile(PathBuf),
+    Notice(String),
 }
 
 pub struct AiPanelState {
@@ -708,6 +719,205 @@ impl AiPanelState {
             ctx.request_repaint();
         });
     }
+
+    pub fn trigger_edu_onboarding_guide(
+        &mut self,
+        cfg: &PlatformSettings,
+        workspace_root: PathBuf,
+        frameworks: Vec<String>,
+        ctx: egui::Context,
+    ) {
+        if self.streaming {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.error_line = Some("Entre na conta CreatingJ para gerar o Guia de Onboarding.".to_owned());
+            return;
+        };
+
+        self.assistant_mode = ChatAssistantMode::Edu;
+        self.error_line = None;
+        self.streaming = true;
+        self.learnable_suggestion = None;
+        let ws_name = workspace_root
+            .file_name()
+            .map_or_else(|| "Projeto".to_owned(), |n| n.to_string_lossy().into_owned());
+        "Escaneando stack, rotas, grafo e regras para gerar Guia EDU...".clone_into(&mut self.status_line);
+        self.messages.push(ChatMessageItem {
+            role: "USER".to_owned(),
+            content: format!(
+                "Gerar Guia Interativo de Onboarding (Modo EDU) para o repositório `{ws_name}`."
+            ),
+            tokens: None,
+        });
+        self.messages.push(ChatMessageItem {
+            role: "ASSISTANT".to_owned(),
+            content: String::new(),
+            tokens: None,
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        let api_url = cfg.api_base_url.clone();
+        let existing_conv = self.active_conversation_id.clone();
+        let project_id = self.selected_project_id.clone();
+
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url).and_then(|api| {
+                let rules: Vec<String> = project_id
+                    .as_deref()
+                    .and_then(|pid| api.list_project_rules(&session.access_token, pid).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| format!("[{}] {}: {}", r.category, r.title, r.content))
+                    .collect();
+
+                let snap = collect_onboarding_snapshot(&workspace_root, &frameworks, &rules);
+                let prompt = build_edu_onboarding_prompt(&snap);
+
+                let conv_id = if let Some(id) = existing_conv {
+                    id
+                } else {
+                    let title = format!("Onboarding EDU — {ws_name}");
+                    let created = api.create_conversation(&session.access_token, &title)?;
+                    let id = created.id.clone();
+                    let _ = tx.send(AiWorkerEvent::ConversationCreated(created));
+                    ctx.request_repaint();
+                    id
+                };
+
+                let mut total_tokens = None;
+                let mut sent_gen = false;
+                api.stream_message_with_options(
+                    &session.access_token,
+                    &conv_id,
+                    &prompt,
+                    project_id.as_deref(),
+                    Some("EDU"),
+                    &cancel,
+                    |ev| {
+                        if !sent_gen && !ev.generation_id.is_empty() {
+                            sent_gen = true;
+                            let _ = tx.send(AiWorkerEvent::GenerationStarted(ev.generation_id));
+                        }
+                        if let Some(delta) = ev.delta
+                            && !delta.is_empty()
+                        {
+                            let _ = tx.send(AiWorkerEvent::Delta(delta));
+                            ctx.request_repaint();
+                        }
+                        if ev.total_tokens.is_some() {
+                            total_tokens = ev.total_tokens;
+                        }
+                    },
+                )?;
+                Ok(total_tokens)
+            });
+
+            match res {
+                Ok(total_tokens) => {
+                    let _ = tx.send(AiWorkerEvent::StreamFinished { total_tokens });
+                }
+                Err(err) => {
+                    let _ = tx.send(AiWorkerEvent::Error(err.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn export_message_as_adr(
+        &self,
+        msg_idx: usize,
+        as_pdf: bool,
+        workspace_root: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let msg = self
+            .messages
+            .get(msg_idx)
+            .ok_or_else(|| "Mensagem não encontrada para exportar ADR.".to_owned())?;
+        let user_question = if msg_idx > 0 {
+            self.messages[..msg_idx]
+                .iter()
+                .rev()
+                .find(|m| m.role == "USER")
+                .map(|m| m.content.as_str())
+        } else {
+            None
+        };
+        let conv_title = self
+            .active_conversation_id
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|c| c.id == id))
+            .map_or("Decisão Arquitetural", |c| c.title.as_str());
+        let project_name = self
+            .selected_project_id
+            .as_deref()
+            .and_then(|id| self.projects.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .or_else(|| {
+                workspace_root
+                    .and_then(|r| r.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "CreatingJ".to_owned());
+        let author = self
+            .user
+            .as_ref()
+            .map_or("Equipe CreatingJ", |u| u.display_name.as_str());
+
+        let out_dir = workspace_root.map_or_else(
+            || std::env::temp_dir().join("CreatingJ-ADRs"),
+            |root| root.join("docs").join("adr"),
+        );
+        let num = next_adr_number(&out_dir);
+        let adr = build_adr_from_turn(num, conv_title, user_question, &msg.content, &project_name, author);
+        if as_pdf {
+            let pdf = save_adr_pdf(&adr, &out_dir)?;
+            let _ = open_path_in_os(&pdf);
+            Ok(pdf)
+        } else {
+            save_adr_markdown(&adr, &out_dir)
+        }
+    }
+
+    pub fn export_message_as_onboarding(
+        &self,
+        msg_idx: usize,
+        as_pdf: bool,
+        workspace_root: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let msg = self
+            .messages
+            .get(msg_idx)
+            .ok_or_else(|| "Mensagem não encontrada para exportar guia.".to_owned())?;
+        let project_name = self
+            .selected_project_id
+            .as_deref()
+            .and_then(|id| self.projects.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .or_else(|| {
+                workspace_root
+                    .and_then(|r| r.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Projeto".to_owned());
+        let out_dir = workspace_root.map_or_else(
+            || std::env::temp_dir().join("CreatingJ-Onboarding"),
+            |root| root.join("docs"),
+        );
+        if as_pdf {
+            let pdf = save_onboarding_pdf(&project_name, &msg.content, &out_dir)?;
+            let _ = open_path_in_os(&pdf);
+            Ok(pdf)
+        } else {
+            save_onboarding_markdown(&project_name, &msg.content, &out_dir)
+        }
+    }
 }
 
 pub fn build_editor_context_preview(
@@ -760,18 +970,22 @@ pub fn build_editor_context_preview(
     }))
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn render_ai_sidebar(
     ui: &mut egui::Ui,
     state: &mut AiPanelState,
     platform_cfg: &PlatformSettings,
     active_tab: Option<&OpenTab>,
+    workspace_root: Option<&Path>,
+    workspace_frameworks: &[String],
     palette: ThemePalette,
-) {
+) -> Option<AiPanelAction> {
     if state.user.is_none() {
         render_ai_login_card(ui, state, platform_cfg, palette);
-        return;
+        return None;
     }
 
+    let mut action: Option<AiPanelAction> = None;
     render_ai_connected_header(ui, state, platform_cfg, palette);
     ui.add_space(4.0);
 
@@ -787,7 +1001,9 @@ pub fn render_ai_sidebar(
         ui.add_space(4.0);
     }
 
-    let msg_height = (ui.available_height() - 155.0).max(110.0);
+    let msg_height = (ui.available_height() - 180.0).max(110.0);
+    let total_msgs = state.messages.len();
+    let mut export_req: Option<(usize, bool, bool)> = None; // (idx, is_onboarding, as_pdf)
     ScrollArea::vertical()
         .id_salt("creatingj_ai_messages")
         .max_height(msg_height)
@@ -795,7 +1011,7 @@ pub fn render_ai_sidebar(
         .stick_to_bottom(true)
         .show(ui, |ui| {
             if state.messages.is_empty() {
-                ui.add_space(24.0);
+                ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
                         RichText::new("Como posso ajudar no seu código?")
@@ -804,14 +1020,23 @@ pub fn render_ai_sidebar(
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Use Ctrl+K no editor para edição inline ou pergunte abaixo.")
+                        RichText::new("Use Ctrl+K no editor para edição inline ou escolha um modo abaixo.")
                             .small()
                             .color(to_color(palette.text_muted)),
                     );
                 });
             }
-            for msg in &state.messages {
-                render_chat_bubble(ui, msg, palette);
+            for (idx, msg) in state.messages.iter().enumerate() {
+                let is_streaming_this = state.streaming && idx + 1 == total_msgs;
+                if let Some((is_onboard, as_pdf)) = render_chat_bubble(
+                    ui,
+                    msg,
+                    state.assistant_mode,
+                    !is_streaming_this,
+                    palette,
+                ) {
+                    export_req = Some((idx, is_onboard, as_pdf));
+                }
                 ui.add_space(6.0);
             }
             if let Some(suggestion) = state.learnable_suggestion.clone() {
@@ -829,8 +1054,40 @@ pub fn render_ai_sidebar(
             }
         });
 
+    if let Some((idx, is_onboarding, as_pdf)) = export_req {
+        let res = if is_onboarding {
+            state.export_message_as_onboarding(idx, as_pdf, workspace_root)
+        } else {
+            state.export_message_as_adr(idx, as_pdf, workspace_root)
+        };
+        match res {
+            Ok(path) => {
+                if as_pdf {
+                    action = Some(AiPanelAction::Notice(format!(
+                        "PDF gerado e aberto: {}",
+                        path.display()
+                    )));
+                } else {
+                    action = Some(AiPanelAction::OpenGeneratedFile(path));
+                }
+            }
+            Err(err) => {
+                action = Some(AiPanelAction::Notice(err));
+            }
+        }
+    }
+
     ui.add_space(6.0);
-    render_ai_composer(ui, state, platform_cfg, active_tab, palette);
+    render_ai_composer(
+        ui,
+        state,
+        platform_cfg,
+        active_tab,
+        workspace_root,
+        workspace_frameworks,
+        palette,
+    );
+    action
 }
 
 #[allow(clippy::too_many_lines)]
@@ -992,7 +1249,15 @@ fn render_ai_connected_header(
     }
 }
 
-fn render_chat_bubble(ui: &mut egui::Ui, msg: &ChatMessageItem, palette: ThemePalette) {
+/// Returns `Some((is_onboarding, as_pdf))` when the user clicks an export button on an assistant bubble.
+fn render_chat_bubble(
+    ui: &mut egui::Ui,
+    msg: &ChatMessageItem,
+    mode: ChatAssistantMode,
+    can_export: bool,
+    palette: ThemePalette,
+) -> Option<(bool, bool)> {
+    let mut export_req = None;
     let is_user = msg.role == "USER";
     let bg = if is_user {
         to_color(palette.bg_elevated)
@@ -1027,15 +1292,70 @@ fn render_chat_bubble(ui: &mut egui::Ui, msg: &ChatMessageItem, palette: ThemePa
                     .small()
                     .color(to_color(palette.text_primary)),
             );
+
+            if !is_user && can_export && msg.content.trim().len() >= 24 {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Copiar").clicked() {
+                        ui.ctx().copy_text(msg.content.clone());
+                    }
+                    let adr_color = if mode == ChatAssistantMode::Architect {
+                        to_color(palette.accent)
+                    } else {
+                        to_color(palette.text_muted)
+                    };
+                    if ui
+                        .small_button(RichText::new("ADR .md").small().color(adr_color))
+                        .on_hover_text("Exportar decisão arquitetural como ADR em Markdown (docs/adr/)")
+                        .clicked()
+                    {
+                        export_req = Some((false, false));
+                    }
+                    if ui
+                        .small_button(RichText::new("ADR .pdf").small().color(adr_color))
+                        .on_hover_text("Exportar decisão arquitetural como ADR em PDF nativo")
+                        .clicked()
+                    {
+                        export_req = Some((false, true));
+                    }
+                    if mode == ChatAssistantMode::Edu {
+                        if ui
+                            .small_button(
+                                RichText::new("Guia .md")
+                                    .small()
+                                    .color(to_color(palette.accent)),
+                            )
+                            .on_hover_text("Salvar guia de onboarding em Markdown (docs/)")
+                            .clicked()
+                        {
+                            export_req = Some((true, false));
+                        }
+                        if ui
+                            .small_button(
+                                RichText::new("Guia .pdf")
+                                    .small()
+                                    .color(to_color(palette.accent)),
+                            )
+                            .on_hover_text("Exportar guia de onboarding em PDF nativo")
+                            .clicked()
+                        {
+                            export_req = Some((true, true));
+                        }
+                    }
+                });
+            }
         });
+    export_req
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_ai_composer(
     ui: &mut egui::Ui,
     state: &mut AiPanelState,
     cfg: &PlatformSettings,
     active_tab: Option<&OpenTab>,
+    workspace_root: Option<&Path>,
+    workspace_frameworks: &[String],
     palette: ThemePalette,
 ) {
     let mut context_payload: Option<String> = None;
@@ -1081,6 +1401,29 @@ fn render_ai_composer(
                     }
                 }
             });
+            if state.assistant_mode == ChatAssistantMode::Edu
+                && let Some(root) = workspace_root
+            {
+                ui.add_space(3.0);
+                if ds_secondary_button(
+                    ui,
+                    "Gerar Guia de Onboarding do Projeto",
+                    !state.streaming,
+                    palette,
+                )
+                .on_hover_text(
+                    "Cruza stack, rotas descobertas, grafo de dependências e regras do projeto para gerar um guia didático",
+                )
+                .clicked()
+                {
+                    state.trigger_edu_onboarding_guide(
+                        cfg,
+                        root.to_path_buf(),
+                        workspace_frameworks.to_vec(),
+                        ui.ctx().clone(),
+                    );
+                }
+            }
             if !state.projects.is_empty() {
                 ui.add_space(2.0);
                 let active_proj_label = state

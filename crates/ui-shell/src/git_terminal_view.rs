@@ -3,11 +3,16 @@ use crate::to_color;
 use creatingj_ai_client::CreatingJApiClient;
 use creatingj_ai_client::redact::redact_secrets;
 use creatingj_ai_client::storage::StoredSession;
+use creatingj_dev_suite::{
+    DiffReviewReport, ReviewSeverity, apply_finding_fix, build_structured_diff_review_prompt,
+    parse_diff_review_response, resolve_finding_path,
+};
 use creatingj_git_client::{
     CommitGraphRow, GitSummary, SideBySideRow, StashEntry, checkout_branch, cherry_pick_commit,
-    commit, create_branch_from_current, diff_against_branch, diff_file, fetch, list_stashes,
-    load_commit_graph, load_summary, pull, push, side_by_side_file_diff, stage_all, stage_file,
-    staged_diff_for_commit, stash_apply, stash_drop, stash_pop, stash_push, unstage_file,
+    commit, create_branch_from_current, diff_against_branch, diff_file, fetch, full_review_diff,
+    list_stashes, load_commit_graph, load_summary, pull, push, side_by_side_file_diff, stage_all,
+    stage_file, staged_diff_for_commit, stash_apply, stash_drop, stash_pop, stash_push,
+    unstage_file,
 };
 use creatingj_settings::{PlatformSettings, ThemePalette};
 use creatingj_terminal::{TerminalOrigin, TerminalSession};
@@ -16,7 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-#[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct GitUiState {
     pub summary: Option<GitSummary>,
@@ -32,6 +36,36 @@ pub struct GitUiState {
     pub show_graph: bool,
     pub ai_commit_busy: bool,
     ai_commit_rx: Option<Receiver<Result<String, String>>>,
+    pub review_report: Option<DiffReviewReport>,
+    pub review_busy: bool,
+    pub review_against_origin: bool,
+    pub show_review_panel: bool,
+    ai_review_rx: Option<Receiver<Result<DiffReviewReport, String>>>,
+}
+
+impl Default for GitUiState {
+    fn default() -> Self {
+        Self {
+            summary: None,
+            stashes: Vec::new(),
+            commit_graph: Vec::new(),
+            last_error: None,
+            commit_message: String::new(),
+            new_branch_name: String::new(),
+            stash_message: String::new(),
+            show_new_branch: false,
+            show_history: false,
+            show_stashes: false,
+            show_graph: false,
+            ai_commit_busy: false,
+            ai_commit_rx: None,
+            review_report: None,
+            review_busy: false,
+            review_against_origin: true,
+            show_review_panel: false,
+            ai_review_rx: None,
+        }
+    }
 }
 
 impl GitUiState {
@@ -118,6 +152,112 @@ impl GitUiState {
             ctx.request_repaint();
         });
     }
+
+    pub fn poll_ai_review(&mut self) -> Option<String> {
+        let rx = self.ai_review_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(Ok(report)) => {
+                self.ai_review_rx = None;
+                self.review_busy = false;
+                self.show_review_panel = true;
+                let msg = format!(
+                    "Revisão Diff IA concluída: {} crítico(s), {} aviso(s), {} sugestão(ões).",
+                    report.critical_count(),
+                    report.warning_count(),
+                    report.suggestion_count()
+                );
+                self.review_report = Some(report);
+                Some(msg)
+            }
+            Ok(Err(err)) => {
+                self.ai_review_rx = None;
+                self.review_busy = false;
+                Some(format!("Erro na revisão de diff com IA: {err}"))
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ai_review_rx = None;
+                self.review_busy = false;
+                None
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    pub fn trigger_ai_diff_review(
+        &mut self,
+        root: &Path,
+        project_id: Option<String>,
+        compare_origin: bool,
+        cfg: &PlatformSettings,
+        session: &StoredSession,
+        ctx: egui::Context,
+    ) -> String {
+        if self.review_busy {
+            return "Revisão de diff já está em andamento...".to_owned();
+        }
+        let branch = self
+            .summary
+            .as_ref()
+            .map_or_else(|| "HEAD".to_owned(), |s| s.branch.clone());
+        let parent_branch = if compare_origin {
+            self.summary
+                .as_ref()
+                .and_then(|s| s.origin.parent_branch.clone())
+        } else {
+            None
+        };
+
+        let (base_ref, diff_raw) = match full_review_diff(root, parent_branch.as_deref(), 28_000) {
+            Ok(pair) => pair,
+            Err(err) => return format!("Erro ao coletar git diff: {err}"),
+        };
+        if diff_raw.trim().is_empty() {
+            return format!(
+                "Nenhuma alteração encontrada no diff ({base_ref}) para revisar."
+            );
+        }
+
+        self.review_busy = true;
+        self.show_review_panel = true;
+        let safe_diff = redact_secrets(&diff_raw);
+        let api_url = cfg.api_base_url.clone();
+        let token = session.access_token.clone();
+        let notice_msg = format!("Revisando diff ({base_ref}) com Constituição e Guardrails...");
+        let (tx, rx) = mpsc::channel();
+        self.ai_review_rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = CreatingJApiClient::new(&api_url)
+                .and_then(|api| {
+                    let rules: Vec<String> = project_id
+                        .as_deref()
+                        .and_then(|pid| api.list_project_rules(&token, pid).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| r.enabled)
+                        .map(|r| format!("[{}] {}: {}", r.category, r.title, r.content))
+                        .collect();
+                    let prompt = build_structured_diff_review_prompt(
+                        &branch,
+                        &base_ref,
+                        &safe_diff,
+                        &rules,
+                    );
+                    let raw = api.ask_one_shot_with_options(
+                        &token,
+                        &format!("Revisão Diff/PR ({branch})"),
+                        &prompt,
+                        project_id.as_deref(),
+                        Some("ARCHITECT"),
+                    )?;
+                    Ok(parse_diff_review_response(&branch, &base_ref, &raw))
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        notice_msg
+    }
 }
 
 pub enum GitUiAction {
@@ -126,6 +266,9 @@ pub enum GitUiAction {
         title: String,
         rows: Vec<SideBySideRow>,
     },
+    OpenFileAtLine(PathBuf, usize),
+    ReloadOpenFile(PathBuf),
+    SendReviewFindingToChat(String),
     Notice(String),
 }
 
@@ -135,6 +278,7 @@ pub fn render_git_tab(
     git_state: &mut GitUiState,
     workspace_root: Option<&Path>,
     ai_session: Option<&StoredSession>,
+    selected_project_id: Option<&str>,
     platform_cfg: &PlatformSettings,
     palette: ThemePalette,
 ) -> Option<GitUiAction> {
@@ -344,25 +488,58 @@ pub fn render_git_tab(
                     .small()
                     .color(to_color(palette.text_muted)),
                 );
-                if ui
-                    .small_button(format!("Diff vs {parent}"))
-                    .on_hover_text("Compara todas as alterações da branch atual contra sua branch de origem")
-                    .clicked()
-                {
-                    match diff_against_branch(root, parent) {
-                        Ok(diff) => {
-                            let text = if diff.trim().is_empty() {
-                                format!("(Sem diferenças entre '{}' e '{parent}')", summary.branch)
-                            } else {
-                                diff
-                            };
-                            action = Some(GitUiAction::ShowDiff(text));
-                        }
-                        Err(err) => {
-                            action = Some(GitUiAction::Notice(format!("Erro diff origem: {err}")));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button(format!("Diff vs {parent}"))
+                        .on_hover_text("Compara todas as alterações da branch atual contra sua branch de origem")
+                        .clicked()
+                    {
+                        match diff_against_branch(root, parent) {
+                            Ok(diff) => {
+                                let text = if diff.trim().is_empty() {
+                                    format!("(Sem diferenças entre '{}' e '{parent}')", summary.branch)
+                                } else {
+                                    diff
+                                };
+                                action = Some(GitUiAction::ShowDiff(text));
+                            }
+                            Err(err) => {
+                                action = Some(GitUiAction::Notice(format!("Erro diff origem: {err}")));
+                            }
                         }
                     }
-                }
+                    if let Some(sess) = ai_session
+                        && ui
+                            .add_enabled(
+                                !git_state.review_busy,
+                                egui::Button::new(
+                                    RichText::new(if git_state.review_busy {
+                                        "Revisando..."
+                                    } else {
+                                        "Revisar PR vs origem"
+                                    })
+                                    .small()
+                                    .strong()
+                                    .color(to_color(palette.accent)),
+                                ),
+                            )
+                            .on_hover_text(format!(
+                                "Revisão automática de Diff/PR contra '{parent}' usando Constituição do Projeto e Clean Code"
+                            ))
+                            .clicked()
+                    {
+                        git_state.review_against_origin = true;
+                        let msg = git_state.trigger_ai_diff_review(
+                            root,
+                            selected_project_id.map(str::to_owned),
+                            true,
+                            platform_cfg,
+                            sess,
+                            ui.ctx().clone(),
+                        );
+                        action = Some(GitUiAction::Notice(msg));
+                    }
+                });
             } else {
                 ui.label(
                     RichText::new(format!("Origem: {}", summary.origin.source.label()))
@@ -430,6 +607,63 @@ pub fn render_git_tab(
         }
         ui.toggle_value(&mut git_state.show_history, "Log");
     });
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if let Some(sess) = ai_session {
+            let label = if git_state.review_busy {
+                "Revisando Diff com IA..."
+            } else {
+                "Revisar Diff com IA"
+            };
+            if ui
+                .add_enabled(
+                    !git_state.review_busy,
+                    egui::Button::new(
+                        RichText::new(label)
+                            .small()
+                            .strong()
+                            .color(to_color(palette.accent)),
+                    ),
+                )
+                .on_hover_text(
+                    "Revisa o git diff usando Constituição do Projeto, Clean Code e Guardrails antes do commit/PR",
+                )
+                .clicked()
+            {
+                let use_origin =
+                    git_state.review_against_origin && summary.origin.parent_branch.is_some();
+                let msg = git_state.trigger_ai_diff_review(
+                    root,
+                    selected_project_id.map(str::to_owned),
+                    use_origin,
+                    platform_cfg,
+                    sess,
+                    ui.ctx().clone(),
+                );
+                action = Some(GitUiAction::Notice(msg));
+            }
+            if summary.origin.parent_branch.is_some() {
+                ui.checkbox(&mut git_state.review_against_origin, "vs origem");
+            }
+            if git_state.review_report.is_some() {
+                ui.toggle_value(&mut git_state.show_review_panel, "Parecer");
+            }
+        } else {
+            ui.label(
+                RichText::new("Entre no Chat IA para usar Revisão de Diff com IA.")
+                    .small()
+                    .color(to_color(palette.text_muted)),
+            );
+        }
+    });
+
+    if git_state.show_review_panel
+        && let Some(rev_act) =
+            render_ai_diff_review_section(ui, root, git_state, palette, &mut refresh_needed)
+    {
+        action = Some(rev_act);
+    }
 
     ui.separator();
 
@@ -908,5 +1142,247 @@ pub fn render_terminal_tab(
             }
         });
 
+    action
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_ai_diff_review_section(
+    ui: &mut egui::Ui,
+    root: &Path,
+    git_state: &mut GitUiState,
+    palette: ThemePalette,
+    refresh_needed: &mut bool,
+) -> Option<GitUiAction> {
+    let mut action = None;
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(to_color(palette.bg_elevated))
+        .stroke(Stroke::new(0.8, to_color(palette.accent)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("REVISOR DIFF / PR IA")
+                        .small()
+                        .strong()
+                        .color(to_color(palette.accent)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("X").clicked() {
+                        git_state.show_review_panel = false;
+                    }
+                    if let Some(rep) = &git_state.review_report
+                        && ui
+                            .small_button("Copiar MD")
+                            .on_hover_text("Copiar parecer completo em Markdown")
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(rep.export_markdown());
+                        action = Some(GitUiAction::Notice(
+                            "Parecer da revisão copiado em Markdown!".to_owned(),
+                        ));
+                    }
+                });
+            });
+
+            if git_state.review_busy {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Analisando diff com Constituição do Projeto, Clean Code e Guardrails...")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            }
+
+            let Some(report) = git_state.review_report.as_mut() else {
+                ui.label(
+                    RichText::new("Clique em 'Revisar Diff com IA' para analisar antes do commit/PR.")
+                        .small()
+                        .color(to_color(palette.text_muted)),
+                );
+                return;
+            };
+
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("{} CRÍTICO", report.critical_count()))
+                        .small()
+                        .strong()
+                        .color(to_color(if report.critical_count() > 0 {
+                            palette.danger
+                        } else {
+                            palette.text_muted
+                        })),
+                );
+                ui.label(RichText::new("·").small().color(to_color(palette.text_muted)));
+                ui.label(
+                    RichText::new(format!("{} AVISO", report.warning_count()))
+                        .small()
+                        .strong()
+                        .color(to_color(if report.warning_count() > 0 {
+                            palette.warning
+                        } else {
+                            palette.text_muted
+                        })),
+                );
+                ui.label(RichText::new("·").small().color(to_color(palette.text_muted)));
+                ui.label(
+                    RichText::new(format!("{} SUGESTÃO", report.suggestion_count()))
+                        .small()
+                        .strong()
+                        .color(to_color(palette.accent)),
+                );
+            });
+
+            if !report.summary.trim().is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(&report.summary)
+                        .small()
+                        .color(to_color(palette.text_primary)),
+                );
+            }
+
+            if report.findings.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Nenhum problema detectado! Diff limpo para commit/PR.")
+                        .small()
+                        .color(to_color(palette.success)),
+                );
+                return;
+            }
+
+            ui.add_space(4.0);
+            ScrollArea::vertical()
+                .id_salt("creatingj_git_ai_review_findings")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for finding in &mut report.findings {
+                        let sev_color = match finding.severity {
+                            ReviewSeverity::Critical => to_color(palette.danger),
+                            ReviewSeverity::Warning => to_color(palette.warning),
+                            ReviewSeverity::Suggestion => to_color(palette.accent),
+                        };
+                        Frame::new()
+                            .fill(to_color(palette.bg_editor))
+                            .stroke(Stroke::new(0.6, sev_color))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("[{}]", finding.severity.label()))
+                                            .monospace()
+                                            .small()
+                                            .strong()
+                                            .color(sev_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(&finding.category)
+                                            .small()
+                                            .color(to_color(palette.text_muted)),
+                                    );
+                                    if finding.applied {
+                                        ui.label(
+                                            RichText::new("✓ Aplicado")
+                                                .small()
+                                                .strong()
+                                                .color(to_color(palette.success)),
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(&finding.title)
+                                        .small()
+                                        .strong()
+                                        .color(to_color(palette.text_primary)),
+                                );
+                                if !finding.file.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("{}:{}", finding.file, finding.line))
+                                            .monospace()
+                                            .small()
+                                            .color(to_color(palette.accent_secondary)),
+                                    );
+                                }
+                                if let Some(rule) = &finding.rule_ref {
+                                    ui.label(
+                                        RichText::new(format!("Regra: {rule}"))
+                                            .small()
+                                            .color(to_color(palette.warning)),
+                                    );
+                                }
+                                if !finding.detail.is_empty() {
+                                    ui.label(
+                                        RichText::new(&finding.detail)
+                                            .small()
+                                            .color(to_color(palette.text_muted)),
+                                    );
+                                }
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if !finding.file.is_empty()
+                                        && ui.small_button("Ir p/ linha").clicked()
+                                    {
+                                        match resolve_finding_path(root, &finding.file) {
+                                            Ok(full) => {
+                                                action = Some(GitUiAction::OpenFileAtLine(
+                                                    full,
+                                                    finding.line,
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                action = Some(GitUiAction::Notice(err));
+                                            }
+                                        }
+                                    }
+                                    if !finding.applied
+                                        && finding.original_snippet.is_some()
+                                        && finding.fix_snippet.is_some()
+                                        && ui
+                                            .button(
+                                                RichText::new("Aplicar Fix")
+                                                    .small()
+                                                    .strong()
+                                                    .color(to_color(palette.success)),
+                                            )
+                                            .clicked()
+                                    {
+                                        match apply_finding_fix(root, finding) {
+                                            Ok(patched) => {
+                                                finding.applied = true;
+                                                *refresh_needed = true;
+                                                action =
+                                                    Some(GitUiAction::ReloadOpenFile(patched));
+                                            }
+                                            Err(err) => {
+                                                action = Some(GitUiAction::Notice(err));
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("Discutir IA").clicked() {
+                                        let prompt = format!(
+                                            "Ajude-me a resolver este achado de revisão de código:\n- Severidade: {}\n- Arquivo: {}:{}\n- Título: {}\n- Detalhe: {}",
+                                            finding.severity.label(),
+                                            finding.file,
+                                            finding.line,
+                                            finding.title,
+                                            finding.detail
+                                        );
+                                        action =
+                                            Some(GitUiAction::SendReviewFindingToChat(prompt));
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
     action
 }

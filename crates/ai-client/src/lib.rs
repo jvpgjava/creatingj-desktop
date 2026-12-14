@@ -435,14 +435,33 @@ impl CreatingJApiClient {
         title: &str,
         prompt: &str,
     ) -> Result<String, AiClientError> {
+        self.ask_one_shot_with_options(access_token, title, prompt, None, None)
+    }
+
+    pub fn ask_one_shot_with_options(
+        &self,
+        access_token: &str,
+        title: &str,
+        prompt: &str,
+        project_id: Option<&str>,
+        assistant_mode: Option<&str>,
+    ) -> Result<String, AiClientError> {
         let conv = self.create_conversation(access_token, title)?;
         let cancel = AtomicBool::new(false);
         let mut collected = String::new();
-        self.stream_message(access_token, &conv.id, prompt, &cancel, |ev| {
-            if let Some(delta) = ev.delta {
-                collected.push_str(&delta);
-            }
-        })?;
+        self.stream_message_with_options(
+            access_token,
+            &conv.id,
+            prompt,
+            project_id,
+            assistant_mode,
+            &cancel,
+            |ev| {
+                if let Some(delta) = ev.delta {
+                    collected.push_str(&delta);
+                }
+            },
+        )?;
         Ok(collected)
     }
 

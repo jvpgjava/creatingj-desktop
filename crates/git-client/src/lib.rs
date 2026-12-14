@@ -671,6 +671,51 @@ pub fn diff_against_branch(root: &Path, parent_branch: &str) -> Result<String, G
     }
 }
 
+/// Returns a unified diff suitable for AI PR/Diff review.
+/// - When `parent_branch` is `Some(parent)`, compares the merge-base with `parent` against the
+///   current working tree (capturing committed, staged and unstaged changes of this branch).
+/// - When `parent_branch` is `None`, compares `HEAD` against the current working tree (all staged
+///   and unstaged local changes before commit).
+pub fn full_review_diff(
+    root: &Path,
+    parent_branch: Option<&str>,
+    max_bytes: usize,
+) -> Result<(String, String), GitError> {
+    let limit = max_bytes.clamp(2_048, MAX_DIFF_BYTES);
+    let (base_label, raw) = if let Some(parent) = parent_branch.filter(|p| !p.trim().is_empty()) {
+        let trimmed = parent.trim();
+        let diff = if let Ok(mb) = run_git(root, &["merge-base", trimmed, "HEAD"]) {
+            let base_sha = mb.trim();
+            if base_sha.is_empty() {
+                run_git(root, &["diff", "--stat", "-p", &format!("{trimmed}...HEAD")])?
+            } else {
+                run_git(root, &["diff", "--stat", "-p", base_sha])?
+            }
+        } else {
+            run_git(root, &["diff", "--stat", "-p", &format!("{trimmed}...HEAD")])?
+        };
+        (format!("branch origem ({trimmed})"), diff)
+    } else {
+        let diff = run_git(root, &["diff", "HEAD", "--stat", "-p"]).or_else(|_| {
+            let staged = run_git(root, &["diff", "--cached", "--stat", "-p"]).unwrap_or_default();
+            let unstaged = run_git(root, &["diff", "--stat", "-p"]).unwrap_or_default();
+            Ok::<String, GitError>(format!("{staged}\n{unstaged}"))
+        })?;
+        ("HEAD (alterações locais)".to_owned(), diff)
+    };
+
+    let clipped = if raw.len() <= limit {
+        raw
+    } else {
+        let mut end = limit;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n\n[diff truncado ao limite de {} KB]", &raw[..end], limit / 1024)
+    };
+    Ok((base_label, clipped))
+}
+
 pub fn side_by_side_file_diff(
     root: &Path,
     relative_path: &Path,

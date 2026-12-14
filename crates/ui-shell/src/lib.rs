@@ -17,7 +17,9 @@ mod tasks_view;
 use agent_panel_view::{
     AgentAndTasksState, AgentUiAction, RightPanelTab, render_agent_tab, render_remote_tasks_tab,
 };
-use ai_panel_view::{AiPanelState, build_editor_context_preview, render_ai_sidebar};
+use ai_panel_view::{
+    AiPanelAction, AiPanelState, build_editor_context_preview, render_ai_sidebar,
+};
 use creatingj_ai_client::redact::redact_secrets;
 use creatingj_lsp_client::{
     Diagnostic, DiagnosticSeverity, LspClient, default_server_for_language, file_uri_to_path,
@@ -709,12 +711,52 @@ impl StudioShellApp {
         }
     }
 
+    fn reload_or_open_file(&mut self, path: &Path) {
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.editor.file_path() == Some(path))
+            && let Ok(editor) = TextEditor::open_file(path.to_path_buf())
+        {
+            let mut tab = OpenTab::from_editor(editor);
+            if let Some(ws) = &self.workspace_tree {
+                tab.refresh_git_meta(Some(ws.root()));
+            }
+            self.tabs[idx] = tab;
+            self.active_tab = Some(idx);
+            self.status_notice = Some(format!("Fix aplicado e recarregado: {}", path.display()));
+            return;
+        }
+        self.open_file_at(path.to_path_buf(), None, None);
+        self.status_notice = Some(format!("Fix aplicado em: {}", path.display()));
+    }
+
     fn trigger_ai_code_review(&mut self, ctx: egui::Context) {
         let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) else {
             self.status_notice =
                 Some("Abra um repositório Git para rodar o AI Code Review.".to_owned());
             return;
         };
+        if let Some(session) = self.ai_state.session.clone() {
+            let use_origin = self
+                .git_state
+                .summary
+                .as_ref()
+                .and_then(|s| s.origin.parent_branch.as_ref())
+                .is_some();
+            let msg = self.git_state.trigger_ai_diff_review(
+                &root,
+                self.ai_state.selected_project_id.clone(),
+                use_origin,
+                &self.settings.platform,
+                &session,
+                ctx,
+            );
+            self.settings.show_sidebar = true;
+            self.sidebar_tab = SidebarTab::Git;
+            self.status_notice = Some(msg);
+            return;
+        }
         let branch = self
             .git_state
             .summary
@@ -1347,6 +1389,26 @@ impl StudioShellApp {
             }
             PaletteAction::TriggerAiCodeReview => {
                 self.trigger_ai_code_review(ctx.clone());
+            }
+            PaletteAction::TriggerEduOnboardingGuide => {
+                if let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf()) {
+                    let fw_names: Vec<String> = self
+                        .workspace_frameworks
+                        .iter()
+                        .map(|f| f.display_name().to_owned())
+                        .collect();
+                    self.settings.show_ai_panel = true;
+                    self.right_tab = RightPanelTab::Chat;
+                    self.ai_state.trigger_edu_onboarding_guide(
+                        &self.settings.platform,
+                        root,
+                        fw_names,
+                        ctx.clone(),
+                    );
+                } else {
+                    self.status_notice =
+                        Some("Abra um workspace (Ctrl+O) para gerar o Guia de Onboarding EDU.".to_owned());
+                }
             }
             PaletteAction::OpenInlineAi => {
                 if let Some(idx) = self.active_tab
@@ -2063,6 +2125,8 @@ impl StudioShellApp {
         let palette = self.settings.theme.palette();
         let mut pending_action: Option<SidebarAction> = None;
         let mut pending_dev_action: Option<DevSuiteAction> = None;
+        let mut pending_reload_file: Option<PathBuf> = None;
+        let mut pending_ai_chat_prompt: Option<String> = None;
         let mut jump_line: Option<usize> = None;
 
         let active_file_path = self
@@ -2181,6 +2245,7 @@ impl StudioShellApp {
                                 &mut self.git_state,
                                 root,
                                 self.ai_state.session.as_ref(),
+                                self.ai_state.selected_project_id.as_deref(),
                                 &self.settings.platform,
                                 palette,
                             ) {
@@ -2192,6 +2257,19 @@ impl StudioShellApp {
                                     }
                                     GitUiAction::ShowSideBySideDiff { title, rows } => {
                                         self.sbs_diff = Some(SideBySideDiffState { title, rows });
+                                    }
+                                    GitUiAction::OpenFileAtLine(path, line) => {
+                                        pending_action = Some(SidebarAction::OpenFile {
+                                            path,
+                                            line: Some(line.saturating_sub(1)),
+                                            col: Some(0),
+                                        });
+                                    }
+                                    GitUiAction::ReloadOpenFile(path) => {
+                                        pending_reload_file = Some(path);
+                                    }
+                                    GitUiAction::SendReviewFindingToChat(prompt) => {
+                                        pending_ai_chat_prompt = Some(prompt);
                                     }
                                     GitUiAction::Notice(msg) => {
                                         pending_action = Some(SidebarAction::Notice(msg));
@@ -2228,6 +2306,16 @@ impl StudioShellApp {
 
         if let Some(act) = pending_dev_action {
             self.handle_dev_suite_action(act, ui.ctx().clone());
+        }
+        if let Some(path) = pending_reload_file {
+            self.reload_or_open_file(&path);
+        }
+        if let Some(prompt) = pending_ai_chat_prompt {
+            self.send_prompt_to_ai(
+                prompt,
+                "Achado da revisão enviado para discussão no Chat IA.",
+                ui.ctx().clone(),
+            );
         }
 
         if let Some(line) = jump_line {
@@ -2304,6 +2392,7 @@ impl StudioShellApp {
         clicked_line
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_ai_panel(&mut self, ui: &mut egui::Ui) {
         if !self.settings.show_ai_panel {
             return;
@@ -2311,7 +2400,13 @@ impl StudioShellApp {
         let palette = self.settings.theme.palette();
         let active_tab = self.active_tab.and_then(|i| self.tabs.get(i));
         let workspace_root = self.workspace_tree.as_ref().map(LazyFileTree::root);
+        let fw_names: Vec<String> = self
+            .workspace_frameworks
+            .iter()
+            .map(|f| f.display_name().to_owned())
+            .collect();
         let mut agent_action: Option<AgentUiAction> = None;
+        let mut ai_panel_action: Option<AiPanelAction> = None;
 
         egui::Panel::right("creatingj_ai_panel")
             .default_size(336.0)
@@ -2346,13 +2441,17 @@ impl StudioShellApp {
                     ui.separator();
 
                     match self.right_tab {
-                        RightPanelTab::Chat => render_ai_sidebar(
-                            ui,
-                            &mut self.ai_state,
-                            &self.settings.platform,
-                            active_tab,
-                            palette,
-                        ),
+                        RightPanelTab::Chat => {
+                            ai_panel_action = render_ai_sidebar(
+                                ui,
+                                &mut self.ai_state,
+                                &self.settings.platform,
+                                active_tab,
+                                workspace_root,
+                                &fw_names,
+                                palette,
+                            );
+                        }
                         RightPanelTab::Agent => {
                             agent_action = render_agent_tab(
                                 ui,
@@ -2381,6 +2480,18 @@ impl StudioShellApp {
                     }
                 });
             });
+
+        if let Some(ai_act) = ai_panel_action {
+            match ai_act {
+                AiPanelAction::OpenGeneratedFile(path) => {
+                    self.open_file_at(path.clone(), None, None);
+                    self.status_notice = Some(format!("Documento exportado e aberto: {}", path.display()));
+                }
+                AiPanelAction::Notice(msg) => {
+                    self.status_notice = Some(msg);
+                }
+            }
+        }
 
         if let Some(AgentUiAction::RunApprovedCommand(cmd)) = agent_action
             && let Some(root) = self.workspace_tree.as_ref().map(|t| t.root().to_path_buf())
@@ -3216,6 +3327,9 @@ impl eframe::App for StudioShellApp {
         self.memories_state.poll_events();
         self.inline_ai.poll_events();
         if let Some(msg) = self.git_state.poll_ai_commit() {
+            self.status_notice = Some(msg);
+        }
+        if let Some(msg) = self.git_state.poll_ai_review() {
             self.status_notice = Some(msg);
         }
         if let Some(msg) = self.http_state.poll_response() {
