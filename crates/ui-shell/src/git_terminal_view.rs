@@ -408,13 +408,13 @@ pub fn render_git_tab(
         return action;
     };
 
-    // Exclusive CreatingJ Branch Origin / Lineage Card
+    // Exclusive CreatingJ Branch Origin / Lineage Card (calm hairline surface)
     ui.add_space(4.0);
     Frame::new()
-        .fill(to_color(palette.bg_elevated).linear_multiply(0.7))
-        .stroke(Stroke::new(0.8, to_color(palette.accent_secondary)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
+        .fill(to_color(palette.bg_app))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1156,10 +1156,10 @@ fn render_ai_diff_review_section(
     let mut action = None;
     ui.add_space(4.0);
     Frame::new()
-        .fill(to_color(palette.bg_elevated))
-        .stroke(Stroke::new(0.8, to_color(palette.accent)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
+        .fill(to_color(palette.bg_app))
+        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1269,10 +1269,10 @@ fn render_ai_diff_review_section(
                             ReviewSeverity::Suggestion => to_color(palette.accent),
                         };
                         Frame::new()
-                            .fill(to_color(palette.bg_editor))
-                            .stroke(Stroke::new(0.6, sev_color))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(Margin::same(6))
+                            .fill(to_color(palette.bg_panel))
+                            .stroke(Stroke::new(1.0, to_color(palette.border)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(7))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {

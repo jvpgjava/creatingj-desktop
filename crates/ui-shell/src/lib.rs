@@ -1636,12 +1636,13 @@ impl StudioShellApp {
         let ctx = ui.ctx().clone();
 
         egui::Panel::top("creatingj_top_bar")
-            .exact_size(40.0)
+            .exact_size(38.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
-                    .inner_margin(Margin::symmetric(10, 5)),
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1816,11 +1817,12 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         egui::Panel::left("creatingj_tool_rail")
-            .exact_size(44.0)
+            .exact_size(42.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
                     .inner_margin(Margin::symmetric(4, 6)),
             )
             .show(ui, |ui| {
@@ -1977,6 +1979,7 @@ impl StudioShellApp {
             .frame(
                 Frame::new()
                     .fill(to_color(palette.bg_app))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
                     .inner_margin(Margin::symmetric(12, 2)),
             )
             .show(ui, |ui| {
@@ -2136,18 +2139,14 @@ impl StudioShellApp {
             .map(Path::to_path_buf);
 
         egui::Panel::left("creatingj_sidebar")
-            .default_size(262.0)
+            .default_size(260.0)
             .min_size(204.0)
             .max_size(440.0)
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_app))
-                    .inner_margin(Margin {
-                        left: 2,
-                        right: 3,
-                        top: 3,
-                        bottom: 3,
-                    }),
+                    .fill(to_color(palette.bg_panel))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 ds_island_frame(palette, false, 10).show(ui, |ui| {
@@ -2409,18 +2408,14 @@ impl StudioShellApp {
         let mut ai_panel_action: Option<AiPanelAction> = None;
 
         egui::Panel::right("creatingj_ai_panel")
-            .default_size(336.0)
-            .min_size(255.0)
+            .default_size(340.0)
+            .min_size(260.0)
             .max_size(560.0)
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_app))
-                    .inner_margin(Margin {
-                        left: 3,
-                        right: 6,
-                        top: 3,
-                        bottom: 3,
-                    }),
+                    .fill(to_color(palette.bg_panel))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 ds_island_frame(palette, false, 10).show(ui, |ui| {
@@ -2519,18 +2514,14 @@ impl StudioShellApp {
         }
         let palette = self.settings.theme.palette();
         egui::Panel::bottom("creatingj_bottom_panel")
-            .default_size(180.0)
-            .min_size(108.0)
+            .default_size(185.0)
+            .min_size(110.0)
             .resizable(true)
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_app))
-                    .inner_margin(Margin {
-                        left: 3,
-                        right: 3,
-                        top: 3,
-                        bottom: 3,
-                    }),
+                    .fill(to_color(palette.bg_panel))
+                    .stroke(Stroke::new(1.0, to_color(palette.border)))
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 ds_island_frame(palette, false, 9).show(ui, |ui| {
@@ -2771,13 +2762,8 @@ impl StudioShellApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(to_color(palette.bg_app))
-                    .inner_margin(Margin {
-                        left: 3,
-                        right: 3,
-                        top: 3,
-                        bottom: 3,
-                    }),
+                    .fill(to_color(palette.bg_editor))
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
                 ds_island_frame(palette, true, 0).show(ui, |ui| {
@@ -3269,13 +3255,8 @@ impl StudioShellApp {
 
         Frame::new()
             .fill(to_color(palette.bg_panel))
-            .corner_radius(CornerRadius {
-                nw: 10,
-                ne: 10,
-                sw: 0,
-                se: 0,
-            })
-            .inner_margin(Margin::symmetric(6, 2))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::ZERO)
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("creatingj_tab_bar")

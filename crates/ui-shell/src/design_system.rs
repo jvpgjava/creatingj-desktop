@@ -40,7 +40,13 @@ pub enum DockToggleKind {
     RightAi,
 }
 
-/// Floating modular card container (`JetBrains` Islands UI style).
+/// Returns a true Semibold UI font (`seguisb.ttf` on Windows, `NotoSans-SemiBold` on Linux)
+/// so headings, active tabs, and primary actions have real typographic hierarchy.
+pub fn ds_semibold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// Seamless architectural panel container (Zed × Cursor × Linear flush chrome).
 pub fn ds_island_frame(palette: ThemePalette, is_editor: bool, pad: i8) -> Frame {
     Frame::new()
         .fill(to_color(if is_editor {
@@ -48,8 +54,8 @@ pub fn ds_island_frame(palette: ThemePalette, is_editor: bool, pad: i8) -> Frame
         } else {
             palette.bg_panel
         }))
-        .stroke(Stroke::new(1.0, to_color(palette.border)))
-        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::same(pad))
 }
 
@@ -162,10 +168,29 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         ]
     };
 
+    let semibold_candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ]
+    };
+
     let mono_candidates: &[&str] = if cfg!(target_os = "windows") {
         &[
-            r"C:\Windows\Fonts\CascadiaMono.ttf",
             r"C:\Windows\Fonts\CascadiaCode.ttf",
+            r"C:\Windows\Fonts\CascadiaMono.ttf",
             r"C:\Windows\Fonts\consola.ttf",
         ]
     } else if cfg!(target_os = "macos") {
@@ -189,6 +214,25 @@ pub fn install_system_fonts(ctx: &egui::Context) {
             family.insert(0, "cj_ui".to_owned());
         }
     }
+
+    let mut semibold_stack = vec!["cj_ui".to_owned()];
+    if let Some(bytes) = load_first_existing_font(semibold_candidates) {
+        fonts.font_data.insert(
+            "cj_ui_semibold".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        semibold_stack.insert(0, "cj_ui_semibold".to_owned());
+    }
+    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+        for fallback in prop {
+            if !semibold_stack.contains(fallback) {
+                semibold_stack.push(fallback.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semibold_stack);
 
     if let Some(bytes) = load_first_existing_font(mono_candidates) {
         fonts
@@ -269,38 +313,43 @@ pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
     let accent = to_color(p.accent);
 
     let hover_bg = if is_dark {
-        Color32::from_rgb(47, 50, 56)
+        Color32::from_rgb(35, 39, 50)
     } else {
-        Color32::from_rgb(218, 222, 232)
+        Color32::from_rgb(228, 231, 240)
     };
     let active_bg = if is_dark {
-        Color32::from_rgb(56, 60, 68)
+        Color32::from_rgb(44, 49, 63)
     } else {
-        Color32::from_rgb(206, 211, 224)
+        Color32::from_rgb(216, 220, 232)
+    };
+    let subtle_border = if is_dark {
+        Color32::from_rgb(42, 46, 58)
+    } else {
+        border
     };
 
     visuals.panel_fill = bg_panel;
     visuals.window_fill = bg_panel;
-    visuals.extreme_bg_color = bg_editor;
+    visuals.extreme_bg_color = bg_app;
     visuals.faint_bg_color = bg_app;
     visuals.code_bg_color = bg_editor;
     visuals.override_text_color = Some(text_primary);
     visuals.hyperlink_color = accent;
 
     visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.window_stroke = Stroke::new(1.0, border);
+    visuals.window_stroke = Stroke::new(1.0, subtle_border);
     visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.window_shadow = Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, 12],
+        blur: 32,
         spread: 0,
-        color: Color32::from_black_alpha(if is_dark { 120 } else { 36 }),
+        color: Color32::from_black_alpha(if is_dark { 150 } else { 36 }),
     };
     visuals.popup_shadow = Shadow {
-        offset: [0, 4],
-        blur: 14,
+        offset: [0, 6],
+        blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha(if is_dark { 95 } else { 28 }),
+        color: Color32::from_black_alpha(if is_dark { 125 } else { 28 }),
     };
 
     // Noninteractive: hairline separators and clean muted labels
@@ -308,19 +357,19 @@ pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
     visuals.widgets.noninteractive.weak_bg_fill = bg_panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text_muted);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(5);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-    // Inactive: crisp tactile Islands surface for standard buttons & inputs
+    // Inactive: calm matte surface without noisy heavy borders
     visuals.widgets.inactive.bg_fill = bg_elevated;
-    visuals.widgets.inactive.weak_bg_fill = bg_elevated;
+    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
-    // Hovered: clean surface lift
+    // Hovered: refined tonal lift
     visuals.widgets.hovered.bg_fill = hover_bg;
-    visuals.widgets.hovered.weak_bg_fill = hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, border);
+    visuals.widgets.hovered.weak_bg_fill = bg_elevated;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, subtle_border);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
     visuals.widgets.hovered.expansion = 0.0;
@@ -341,7 +390,7 @@ pub fn apply_ide_theme(ctx: &egui::Context, theme: ThemeKind) {
     visuals.widgets.open.corner_radius = CornerRadius::same(6);
 
     // Clean cobalt selection wash
-    visuals.selection.bg_fill = accent.linear_multiply(if is_dark { 0.26 } else { 0.16 });
+    visuals.selection.bg_fill = accent.linear_multiply(if is_dark { 0.24 } else { 0.14 });
     visuals.selection.stroke = Stroke::new(1.0, accent);
 
     visuals.text_cursor.stroke = Stroke::new(1.5, accent);
@@ -367,7 +416,7 @@ pub fn ds_modal_frame(palette: ThemePalette) -> Frame {
         })
 }
 
-/// Solid cobalt-blue primary CTA button (`IntelliJ` Islands / Cursor style).
+/// Solid primary CTA button (Linear × Cursor crisp style).
 pub fn ds_primary_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -375,8 +424,8 @@ pub fn ds_primary_button(
     full_width: bool,
     palette: ThemePalette,
 ) -> Response {
-    let font = FontId::new(12.2, FontFamily::Proportional);
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::WHITE));
+    let font = ds_semibold_font(12.0);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE));
     let w = if full_width {
         ui.available_width().max(80.0)
     } else {
@@ -387,18 +436,18 @@ pub fn ds_primary_button(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 29.0), sense);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let base = Color32::from_rgb(56, 113, 225);
+        let accent = to_color(palette.accent);
         let bg = if !enabled {
             to_color(palette.bg_elevated)
         } else if resp.is_pointer_button_down_on() {
-            Color32::from_rgb(47, 94, 185)
+            accent.linear_multiply(0.84)
         } else if resp.hovered() {
-            to_color(palette.accent)
+            accent
         } else {
-            base
+            accent.linear_multiply(0.92)
         };
         let fg = if enabled {
             Color32::WHITE
@@ -414,18 +463,12 @@ pub fn ds_primary_button(
                 StrokeKind::Inside,
             );
         }
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::new(12.2, FontFamily::Proportional),
-            fg,
-        );
+        p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     }
     resp
 }
 
-/// Subtle secondary button with elevated background and crisp hairline border.
+/// Subtle secondary button with calm matte surface and hairline border.
 pub fn ds_secondary_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -436,7 +479,7 @@ pub fn ds_secondary_button(
     let galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(label.to_owned(), font.clone(), to_color(palette.text_primary))
     });
-    let w = (galley.size().x + 18.0).max(60.0);
+    let w = (galley.size().x + 18.0).max(58.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -446,9 +489,9 @@ pub fn ds_secondary_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if resp.hovered() && enabled {
-            to_color(palette.border)
-        } else {
             to_color(palette.bg_elevated)
+        } else {
+            to_color(palette.bg_panel)
         };
         let fg = if enabled {
             to_color(palette.text_primary)
@@ -467,9 +510,9 @@ pub fn ds_secondary_button(
     resp
 }
 
-/// Top-bar project switcher with custom-painted vector chevron (zero missing glyphs).
+/// Top-bar project switcher with semibold title and custom vector chevron.
 pub fn ds_project_switcher(ui: &mut egui::Ui, label: &str, palette: ThemePalette) -> Response {
-    let font = FontId::new(12.5, FontFamily::Proportional);
+    let font = ds_semibold_font(12.5);
     let galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(label.to_owned(), font.clone(), to_color(palette.text_primary))
     });
@@ -487,7 +530,6 @@ pub fn ds_project_switcher(ui: &mut egui::Ui, label: &str, palette: ThemePalette
             font,
             to_color(palette.text_primary),
         );
-        // Crisp vector down-chevron
         let cx = rect.right() - 10.0;
         let cy = rect.center().y + 0.5;
         let s = Stroke::new(1.3, to_color(palette.text_muted));
@@ -497,73 +539,55 @@ pub fn ds_project_switcher(ui: &mut egui::Ui, label: &str, palette: ThemePalette
     resp
 }
 
-/// Top-bar Run button with crisp vector green Play triangle (zero missing glyphs).
+/// Top-bar Run ghost pill with crisp vector green Play triangle.
 pub fn ds_run_pill_button(ui: &mut egui::Ui, palette: ThemePalette) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(56.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bg = if resp.hovered() {
-            to_color(palette.bg_elevated)
-        } else {
-            to_color(palette.bg_panel)
-        };
-        p.rect_filled(rect, CornerRadius::same(6), bg);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, to_color(palette.border)),
-            StrokeKind::Inside,
-        );
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(6), to_color(palette.bg_elevated));
+        }
         let green = to_color(palette.success);
-        let tx = rect.left() + 13.0;
+        let tx = rect.left() + 12.0;
         let ty = rect.center().y;
         p.add(egui::Shape::convex_polygon(
             vec![
-                pos2(tx - 3.0, ty - 4.2),
-                pos2(tx + 4.2, ty),
-                pos2(tx - 3.0, ty + 4.2),
+                pos2(tx - 3.0, ty - 4.0),
+                pos2(tx + 4.0, ty),
+                pos2(tx - 3.0, ty + 4.0),
             ],
             green,
             Stroke::NONE,
         ));
         p.text(
-            pos2(rect.left() + 24.0, ty),
+            pos2(rect.left() + 23.0, ty),
             Align2::LEFT_CENTER,
             "Run",
-            FontId::new(11.8, FontFamily::Proportional),
+            ds_semibold_font(11.6),
             to_color(palette.text_primary),
         );
     }
     resp
 }
 
-/// Top-bar Debug button with crisp vector red indicator (zero missing glyphs).
+/// Top-bar Debug ghost pill with crisp vector red indicator.
 pub fn ds_debug_pill_button(ui: &mut egui::Ui, palette: ThemePalette) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(68.0, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(66.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bg = if resp.hovered() {
-            to_color(palette.bg_elevated)
-        } else {
-            to_color(palette.bg_panel)
-        };
-        p.rect_filled(rect, CornerRadius::same(6), bg);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, to_color(palette.border)),
-            StrokeKind::Inside,
-        );
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(6), to_color(palette.bg_elevated));
+        }
         let red = to_color(palette.danger);
-        let cx = rect.left() + 13.0;
+        let cx = rect.left() + 12.0;
         let cy = rect.center().y;
-        p.circle_filled(pos2(cx, cy), 3.6, red);
-        p.circle_stroke(pos2(cx, cy), 5.4, Stroke::new(1.0, red.linear_multiply(0.55)));
+        p.circle_filled(pos2(cx, cy), 3.4, red);
+        p.circle_stroke(pos2(cx, cy), 5.2, Stroke::new(1.0, red.linear_multiply(0.45)));
         p.text(
-            pos2(rect.left() + 24.0, cy),
+            pos2(rect.left() + 23.0, cy),
             Align2::LEFT_CENTER,
             "Debug",
-            FontId::new(11.8, FontFamily::Proportional),
+            ds_semibold_font(11.6),
             to_color(palette.text_primary),
         );
     }
@@ -745,14 +769,18 @@ pub fn ds_status_dot(ui: &mut egui::Ui, color: Color32) {
     }
 }
 
-/// Underlined panel sub-tab (Zed / `IntelliJ` New UI style).
+/// Underlined panel sub-tab (Zed / Cursor crisp style with real Semibold active state).
 pub fn ds_panel_tab(
     ui: &mut egui::Ui,
     active: bool,
     label: &str,
     palette: ThemePalette,
 ) -> Response {
-    let font = FontId::new(11.8, FontFamily::Proportional);
+    let font = if active {
+        ds_semibold_font(11.8)
+    } else {
+        FontId::new(11.8, FontFamily::Proportional)
+    };
     let galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             label.to_owned(),
@@ -764,16 +792,16 @@ pub fn ds_panel_tab(
             },
         )
     });
-    let desired = vec2(galley.size().x + 14.0, 26.0);
+    let desired = vec2(galley.size().x + 14.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if resp.hovered() && !active {
             p.rect_filled(
-                rect.shrink2(vec2(1.0, 2.0)),
-                CornerRadius::same(4),
-                to_color(palette.bg_elevated).linear_multiply(0.75),
+                rect.shrink2(vec2(1.0, 3.0)),
+                CornerRadius::same(5),
+                to_color(palette.bg_elevated),
             );
         }
         let text_pos = pos2(
@@ -783,9 +811,9 @@ pub fn ds_panel_tab(
         p.galley(text_pos, galley, Color32::WHITE);
 
         if active {
-            let line_y = rect.bottom() - 1.5;
+            let line_y = rect.bottom() - 1.0;
             p.line_segment(
-                [pos2(rect.left() + 5.0, line_y), pos2(rect.right() - 5.0, line_y)],
+                [pos2(rect.left() + 4.0, line_y), pos2(rect.right() - 4.0, line_y)],
                 Stroke::new(2.0, to_color(palette.accent)),
             );
         }
@@ -793,7 +821,7 @@ pub fn ds_panel_tab(
     resp
 }
 
-/// Zed / `IntelliJ` flush editor tab with top accent line and inline close button.
+/// Authentic Zed / Cursor flush editor tab: active tab merges seamlessly with editor canvas + top accent line.
 #[allow(clippy::too_many_arguments)]
 pub fn ds_editor_tab(
     ui: &mut egui::Ui,
@@ -805,8 +833,12 @@ pub fn ds_editor_tab(
     secondary: bool,
     palette: ThemePalette,
 ) -> (bool, bool) {
-    let title_font = FontId::new(12.0, FontFamily::Proportional);
-    let badge_font = FontId::new(10.0, FontFamily::Monospace);
+    let title_font = if active {
+        ds_semibold_font(12.0)
+    } else {
+        FontId::new(12.0, FontFamily::Proportional)
+    };
+    let badge_font = FontId::new(9.8, FontFamily::Monospace);
 
     let title_color = if active {
         to_color(palette.text_primary)
@@ -817,8 +849,8 @@ pub fn ds_editor_tab(
     let badge_galley = ui.fonts_mut(|f| f.layout_no_wrap(badge.to_owned(), badge_font, badge_color));
 
     let width =
-        (12.0 + badge_galley.size().x + 7.0 + title_galley.size().x + 28.0).clamp(92.0, 240.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+        (12.0 + badge_galley.size().x + 7.0 + title_galley.size().x + 28.0).clamp(96.0, 240.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
 
     let close_rect =
         Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(16.0, 16.0));
@@ -839,44 +871,35 @@ pub fn ds_editor_tab(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let tab_pill = rect.shrink2(vec2(2.0, 3.0));
         if active {
-            p.rect_filled(
-                tab_pill,
-                CornerRadius::same(6),
-                to_color(palette.accent).linear_multiply(0.18),
-            );
-            p.rect_stroke(
-                tab_pill,
-                CornerRadius::same(6),
-                Stroke::new(1.0, to_color(palette.accent).linear_multiply(0.38)),
-                StrokeKind::Inside,
-            );
+            p.rect_filled(rect, CornerRadius::ZERO, to_color(palette.bg_editor));
             p.line_segment(
-                [
-                    pos2(tab_pill.left() + 8.0, rect.bottom() - 1.5),
-                    pos2(tab_pill.right() - 8.0, rect.bottom() - 1.5),
-                ],
+                [pos2(rect.left(), rect.top() + 1.0), pos2(rect.right(), rect.top() + 1.0)],
                 Stroke::new(2.0, to_color(palette.accent)),
             );
         } else if secondary {
-            p.rect_filled(tab_pill, CornerRadius::same(6), to_color(palette.bg_elevated));
+            p.rect_filled(rect, CornerRadius::ZERO, to_color(palette.bg_editor).linear_multiply(0.92));
             p.line_segment(
-                [
-                    pos2(tab_pill.left() + 8.0, rect.bottom() - 1.5),
-                    pos2(tab_pill.right() - 8.0, rect.bottom() - 1.5),
-                ],
+                [pos2(rect.left(), rect.top() + 1.0), pos2(rect.right(), rect.top() + 1.0)],
                 Stroke::new(2.0, to_color(palette.accent_secondary)),
             );
         } else if resp.hovered() {
-            p.rect_filled(
-                tab_pill,
-                CornerRadius::same(6),
-                to_color(palette.bg_elevated).linear_multiply(0.7),
+            p.rect_filled(rect, CornerRadius::ZERO, to_color(palette.bg_elevated));
+        }
+
+        // Subtle right divider hairline between tabs
+        p.line_segment(
+            [pos2(rect.right() - 0.5, rect.top() + 6.0), pos2(rect.right() - 0.5, rect.bottom() - 6.0)],
+            Stroke::new(1.0, to_color(palette.border)),
+        );
+        if !active {
+            p.line_segment(
+                [pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],
+                Stroke::new(1.0, to_color(palette.border)),
             );
         }
 
-        let bx = rect.left() + 10.0;
+        let bx = rect.left() + 11.0;
         let by = rect.center().y - badge_galley.size().y * 0.5;
         let badge_w = badge_galley.size().x;
         p.galley(pos2(bx, by), badge_galley, Color32::WHITE);
@@ -897,7 +920,7 @@ pub fn ds_editor_tab(
                 to_color(palette.text_muted)
             };
             let c = close_rect.center();
-            let r = 3.5;
+            let r = 3.4;
             p.line_segment(
                 [pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)],
                 Stroke::new(1.2, x_col),
@@ -1148,7 +1171,7 @@ pub fn paint_rail_icon(p: &egui::Painter, c: Pos2, icon: RailIcon, color: Color3
     }
 }
 
-/// Welcome screen minimal action card (Cursor / Zed style).
+/// Welcome screen minimal action card (Cursor / Zed × Linear style).
 pub fn ds_action_card(
     ui: &mut egui::Ui,
     icon: RailIcon,
@@ -1158,7 +1181,7 @@ pub fn ds_action_card(
     width: f32,
     palette: ThemePalette,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 62.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 68.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if resp.hovered() {
@@ -1167,7 +1190,7 @@ pub fn ds_action_card(
             to_color(palette.bg_panel)
         };
         let border = if resp.hovered() {
-            to_color(palette.accent).linear_multiply(0.65)
+            to_color(palette.accent).linear_multiply(0.75)
         } else {
             to_color(palette.border)
         };
@@ -1179,9 +1202,19 @@ pub fn ds_action_card(
             StrokeKind::Inside,
         );
 
+        let icon_tile = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 11.0), vec2(26.0, 26.0));
+        p.rect_filled(
+            icon_tile,
+            CornerRadius::same(6),
+            if resp.hovered() {
+                to_color(palette.accent).linear_multiply(0.18)
+            } else {
+                to_color(palette.bg_app)
+            },
+        );
         paint_rail_icon(
             p,
-            pos2(rect.left() + 20.0, rect.top() + 20.0),
+            icon_tile.center(),
             icon,
             if resp.hovered() {
                 to_color(palette.accent)
@@ -1192,7 +1225,7 @@ pub fn ds_action_card(
 
         if !shortcut.is_empty() {
             p.text(
-                pos2(rect.right() - 10.0, rect.top() + 18.0),
+                pos2(rect.right() - 11.0, rect.top() + 20.0),
                 Align2::RIGHT_CENTER,
                 shortcut,
                 FontId::new(10.0, FontFamily::Monospace),
@@ -1201,17 +1234,17 @@ pub fn ds_action_card(
         }
 
         p.text(
-            pos2(rect.left() + 12.0, rect.bottom() - 24.0),
+            pos2(rect.left() + 12.0, rect.bottom() - 23.0),
             Align2::LEFT_CENTER,
             title,
-            FontId::new(12.5, FontFamily::Proportional),
+            ds_semibold_font(12.2),
             to_color(palette.text_primary),
         );
         p.text(
-            pos2(rect.left() + 12.0, rect.bottom() - 10.0),
+            pos2(rect.left() + 12.0, rect.bottom() - 9.5),
             Align2::LEFT_CENTER,
             subtitle,
-            FontId::new(10.8, FontFamily::Proportional),
+            FontId::new(10.6, FontFamily::Proportional),
             to_color(palette.text_muted),
         );
     }

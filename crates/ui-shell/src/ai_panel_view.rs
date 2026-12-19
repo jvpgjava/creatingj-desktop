@@ -1,4 +1,6 @@
-use crate::design_system::{ds_primary_button, ds_secondary_button, ds_status_dot};
+use crate::design_system::{
+    ds_primary_button, ds_secondary_button, ds_semibold_font, ds_status_dot,
+};
 use crate::editor_view::OpenTab;
 use crate::to_color;
 use creatingj_ai_client::models::{
@@ -1259,16 +1261,24 @@ fn render_chat_bubble(
 ) -> Option<(bool, bool)> {
     let mut export_req = None;
     let is_user = msg.role == "USER";
-    let bg = if is_user {
-        to_color(palette.bg_elevated)
+    let (bg, stroke, margin) = if is_user {
+        (
+            to_color(palette.bg_elevated),
+            Stroke::new(1.0, to_color(palette.border)),
+            Margin::symmetric(10, 8),
+        )
     } else {
-        to_color(palette.bg_editor)
+        (
+            to_color(palette.bg_panel),
+            Stroke::NONE,
+            Margin::symmetric(4, 6),
+        )
     };
     Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, to_color(palette.border)))
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let role_header = match (is_user, msg.tokens) {
@@ -1278,18 +1288,17 @@ fn render_chat_bubble(
             };
             ui.label(
                 RichText::new(role_header)
-                    .small()
-                    .strong()
+                    .font(ds_semibold_font(11.0))
                     .color(to_color(if is_user {
-                        palette.accent
+                        palette.text_muted
                     } else {
-                        palette.success
+                        palette.accent
                     })),
             );
-            ui.add_space(2.0);
+            ui.add_space(3.0);
             ui.label(
                 RichText::new(&msg.content)
-                    .small()
+                    .size(12.2)
                     .color(to_color(palette.text_primary)),
             );
 
@@ -1374,10 +1383,10 @@ fn render_ai_composer(
     }
 
     Frame::new()
-        .fill(to_color(palette.bg_elevated))
+        .fill(to_color(palette.bg_app))
         .stroke(Stroke::new(1.0, to_color(palette.border)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some((badge, col)) = context_badge {
